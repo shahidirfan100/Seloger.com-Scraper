@@ -1,7 +1,7 @@
 {
-    "startUrl": "https://www.seloger.com/recherche/location/appartement/paris-75000/paris-16eme-arrondissement-75016/ad09fr41",
+    "startUrl": "https://www.seloger.com/classified-search?distributionTypes=Rent&estateTypes=Apartment&locations=AD02FR1",
     "results_wanted": 20,
-    "max_pages": 2,
+    "max_pages": 3,
     "proxyConfiguration": {
         "useApifyProxy": true,
         "apifyProxyGroups": [

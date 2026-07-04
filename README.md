@@ -1,43 +1,41 @@
 # SeLoger.com Scraper
 
-Extract property listings from SeLoger search pages in a fast, repeatable way. Collect structured rental or sale listing data including price, surface, location, listing URL, agency details, media links, and listing attributes. This actor is built for market research, portfolio monitoring, and automated real estate data pipelines.
-
----
+Extract structured property listing data from SeLoger.com search pages for rental and sale market analysis. Collect prices, locations, property facts, descriptions, agency details, media links, listing dates, and availability signals in a clean dataset built for monitoring, reporting, and lead workflows.
 
 ## Features
 
-- **Search URL based extraction** - Start from any SeLoger search URL.
-- **Paginated collection** - Automatically gathers listings across multiple result pages.
-- **Rich listing fields** - Captures pricing, location, property facts, agency info, and images.
-- **Null-free dataset output** - Omits empty values to keep data clean.
-- **Production-ready output** - Structured records suitable for BI tools and downstream APIs.
+- **Search URL extraction** - Start from any SeLoger search URL with your chosen filters.
+- **Paginated collection** - Gather listings across result pages until your target count is reached.
+- **Rich property records** - Capture pricing, size, rooms, bedrooms, energy class, agency data, images, and floorplans.
+- **Clean output** - Empty values are removed so exports stay easy to use.
+- **Duplicate control** - Listing IDs are tracked during each run to prevent repeated records.
 
 ---
 
 ## Use Cases
 
 ### Rental Market Tracking
-Track listing volume and pricing trends by city, ZIP code, district, or property type. Build recurring snapshots to monitor market shifts over time.
+Monitor asking rents, property sizes, room counts, and listing volume by city, ZIP code, or district. Use repeated runs to build snapshots of market movement over time.
+
+### Sales Research
+Collect sale listings from filtered SeLoger search pages to compare prices, property types, agency coverage, and media quality across target locations.
 
 ### Lead Enrichment
-Collect listing and agency attributes for brokerage operations, CRM enrichment, and lead qualification workflows.
+Gather agency names, phone numbers, profile links, publisher type, and listing descriptions for brokerage research or CRM enrichment.
 
 ### Portfolio Benchmarking
-Compare asking prices and listing characteristics against your own assets or target investment zones.
-
-### PropTech Analytics
-Feed consistent real estate listing data into dashboards, automation workflows, and internal data products.
+Compare active listings against your own assets or investment targets. Track nearby prices, amenities, floorplans, and energy classes for better context.
 
 ---
 
 ## Input Parameters
 
 | Parameter | Type | Required | Default | Description |
-|---|---|---|---|---|
-| `startUrl` | String | No | SeLoger rental apartment search URL | Search URL to start scraping from. |
-| `results_wanted` | Integer | No | `20` | Maximum number of listings to collect. |
-| `max_pages` | Integer | No | `10` | Safety limit for pagination depth. |
-| `proxyConfiguration` | Object | No | `{"useApifyProxy": false}` | Optional proxy settings for blocked environments. |
+|---|---|---:|---|---|
+| `startUrl` | String | No | SeLoger rental apartment search URL | Search URL to collect listings from. |
+| `results_wanted` | Integer | No | `20` | Maximum number of listings to save. |
+| `max_pages` | Integer | No | `10` | Safety cap for paginated collection. |
+| `proxyConfiguration` | Object | No | Apify Proxy settings | Optional proxy settings for more reliable runs. |
 
 ---
 
@@ -48,36 +46,71 @@ Each dataset item can contain:
 | Field | Type | Description |
 |---|---|---|
 | `id` | String | SeLoger listing identifier. |
+| `legacy_id` | String | Legacy listing identifier when provided. |
+| `status` | String | Listing publication status. |
+| `created_at` | String | Listing creation date. |
+| `updated_at` | String | Listing update date. |
+| `has_ai_enrichment` | Boolean | Whether enriched listing data is present. |
 | `url` | String | Absolute listing URL. |
-| `title` | String | Listing type label (for example apartment for rent). |
-| `price` | Number | Raw numeric price. |
-| `price_formatted` | String | Human-readable price text. |
-| `price_additional_information` | String | Additional price context (for example charges included). |
-| `rooms` | Number | Number of rooms when available. |
-| `living_area_m2` | Number | Main living area in square meters. |
+| `brand` | String | Listing brand. |
+| `portal` | String | Source portal name. |
+| `listing_type` | String | Listing display type. |
+| `seller_type` | String | Seller category. |
+| `property_type` | String | Property type code. |
+| `property_type_label` | String | Human-readable property type. |
+| `distribution_type` | String | Rent or sale category. |
+| `title` | String | Listing title. |
+| `main_description_headline` | String | Description headline. |
+| `description` | String | Listing description text. |
+| `description_language` | String | Description language code. |
+| `price` | Number | Numeric price. |
+| `price_value_text` | String | Price text value. |
+| `price_formatted` | String | Formatted price. |
+| `price_modifiers` | String | Price period or unit text. |
+| `price_additional_information` | String | Price context such as charges included. |
+| `price_charges_label` | String | Charges label. |
+| `rooms` | Number or String | Number of rooms. |
+| `bedrooms` | Number or String | Number of bedrooms. |
+| `living_area_m2` | Number or String | Living area in square meters. |
 | `land_area_m2` | Number | Plot area when available. |
-| `energy_class` | String | Energy class indicator. |
+| `floor` | String | Floor information. |
+| `energy_class` | String | Energy performance class. |
+| `keyfacts` | Array | Main listing facts. |
+| `facts` | Array | Structured property facts. |
+| `is_new` | Boolean | Whether the listing is marked new. |
+| `has_3d_visit` | Boolean | Whether a 3D visit is available. |
+| `is_exclusive` | Boolean | Whether the listing is exclusive. |
+| `has_brokerage_fee` | Boolean | Whether brokerage fees are indicated. |
+| `country` | String | Country code. |
 | `city` | String | City name. |
+| `region` | String | Region name. |
 | `zip_code` | String | Postal code. |
-| `district` | String | District or neighborhood text. |
-| `agency_name` | String | Listing agency name. |
+| `district` | String | District or neighborhood. |
+| `is_address_published` | Boolean | Whether the address is public. |
+| `agency_name` | String | Agency or advertiser name. |
+| `agency_type` | String | Agency display type. |
 | `agency_profile_url` | String | Agency profile URL. |
-| `agency_address` | String | Agency address text. |
-| `phone_numbers` | Array | Contact phone numbers when available. |
+| `agency_logo_url` | String | Agency logo URL. |
+| `agency_address` | String | Agency address. |
+| `agency_publisher_type` | String | Publisher category. |
+| `is_private_owner` | Boolean | Whether the advertiser is a private owner. |
+| `phone_numbers` | Array | Contact phone numbers. |
+| `image_count` | Number | Number of listing images. |
 | `image_urls` | Array | Listing image URLs. |
-| `image_count` | Number | Number of images extracted. |
-| `is_new` | Boolean | Indicates newly published listing. |
-| `has_3d_visit` | Boolean | Indicates 3D visit availability. |
-| `is_exclusive` | Boolean | Indicates exclusive listing status. |
+| `floorplan_count` | Number | Number of floorplan images. |
+| `floorplan_urls` | Array | Floorplan image URLs. |
 | `page` | Number | Search result page number. |
-| `total_results` | Number | Total matching results for the search query. |
-| `scraped_at` | String | ISO timestamp of extraction. |
+| `total_results` | Number | Total matching listings reported for the search. |
+| `search_url` | String | Search URL used for the run. |
+| `scraped_at` | String | Extraction timestamp. |
 
 ---
 
 ## Usage Examples
 
-### Basic Run
+### Basic Rental Search
+
+Collect 20 listings from a filtered rental search:
 
 ```json
 {
@@ -88,6 +121,8 @@ Each dataset item can contain:
 
 ### Deeper Pagination
 
+Collect more records while limiting page depth:
+
 ```json
 {
     "startUrl": "https://www.seloger.com/classified-search?distributionTypes=Rent&estateTypes=Apartment&locations=AD02FR1",
@@ -96,7 +131,9 @@ Each dataset item can contain:
 }
 ```
 
-### Run with Proxy
+### Proxy Enabled Run
+
+Use proxy settings when you need more reliable collection:
 
 ```json
 {
@@ -104,7 +141,8 @@ Each dataset item can contain:
     "results_wanted": 50,
     "max_pages": 5,
     "proxyConfiguration": {
-        "useApifyProxy": true
+        "useApifyProxy": true,
+        "apifyProxyGroups": ["RESIDENTIAL"]
     }
 }
 ```
@@ -115,28 +153,35 @@ Each dataset item can contain:
 
 ```json
 {
-    "id": "26NCXJ5QX7WQ",
-    "url": "https://www.seloger.com/annonces/locations/appartement/paris-15eme-75/georges-brassens/262418943.htm",
-    "title": "Appartement à louer",
-    "price": 1350,
-    "price_formatted": "1 350 €/mois",
-    "rooms": 1,
-    "living_area_m2": 29,
-    "energy_class": "D",
-    "city": "Paris 15ème arrondissement",
-    "zip_code": "75015",
-    "district": "Georges Brassens",
-    "agency_name": "YFRI pour CSO",
-    "image_count": 10,
-    "image_urls": [
-        "https://.../image1.jpg",
-        "https://.../image2.jpg"
-    ],
-    "is_new": true,
-    "has_3d_visit": true,
+    "id": "266QSDNMFP9F",
+    "legacy_id": "274076419",
+    "status": "Published",
+    "created_at": "2026-07-03T18:18:00Z",
+    "updated_at": "2026-07-03T18:21:15.318Z",
+    "url": "https://www.seloger.com/annonces/locations/appartement/toulouse-31/274076419.htm",
+    "property_type_label": "Appartement",
+    "distribution_type": "RENT",
+    "title": "Colocation à louer",
+    "description_language": "fr",
+    "price": 504,
+    "price_formatted": "504 €/mois",
+    "rooms": 6,
+    "bedrooms": 5,
+    "living_area_m2": 90,
+    "floor": "1er",
+    "energy_class": "C",
+    "city": "Toulouse",
+    "region": "Occitania",
+    "zip_code": "31300",
+    "district": "Purpan",
+    "agency_name": "OQORO",
+    "agency_publisher_type": "AGENCY",
+    "phone_numbers": ["0755523818"],
+    "image_count": 17,
+    "floorplan_count": 1,
     "page": 1,
-    "total_results": 86297,
-    "scraped_at": "2026-03-09T13:21:45.000Z"
+    "total_results": 96764,
+    "scraped_at": "2026-07-04T07:23:49.092Z"
 }
 ```
 
@@ -144,50 +189,70 @@ Each dataset item can contain:
 
 ## Tips for Best Results
 
-### Use Stable Search URLs
-- Start from a final search URL with all filters already applied.
-- Keep URL parameters explicit for repeatable runs.
+### Start With a Filtered Search
+- Apply city, property type, rent or sale, and other filters on SeLoger first.
+- Use the final search URL as `startUrl` for repeatable results.
 
-### Control Run Size
+### Keep Test Runs Small
 - Use `results_wanted: 20` for quick validation.
-- Increase gradually for larger production runs.
+- Increase gradually for larger research runs.
 
-### Handle Blocking
-- Enable `proxyConfiguration` when you see inconsistent loading.
-- Keep `max_pages` realistic to reduce unnecessary requests.
+### Review Optional Fields
+- Some listings do not publish every fact, floorplan, phone number, or address.
+- Missing source values are omitted from the dataset.
 
 ---
 
 ## Integrations
 
-- **Google Sheets** - Export CSV data for quick analysis.
-- **Airtable** - Build searchable listing databases.
-- **Make** - Trigger automations from new listing snapshots.
-- **Zapier** - Connect listing updates to your existing workflows.
-- **Webhooks** - Deliver fresh data to your own API endpoints.
+Connect your data with:
+
+- **Google Sheets** - Review listings and pricing in spreadsheets.
+- **Airtable** - Build searchable property databases.
+- **Make** - Trigger workflows from new listing snapshots.
+- **Zapier** - Send listing data to business tools.
+- **Webhooks** - Deliver fresh records to your systems.
 
 ### Export Formats
 
-- **JSON** for APIs and development workflows
-- **CSV** for spreadsheet analysis
-- **Excel** for reporting
-- **XML** for integration pipelines
+- **JSON** - For structured workflows.
+- **CSV** - For spreadsheet analysis.
+- **Excel** - For reporting.
+- **XML** - For integration pipelines.
 
 ---
 
-## FAQ
+## Frequently Asked Questions
 
-### Why are some fields missing on certain listings?
-Listings vary by advertiser and listing completeness. The actor excludes empty values to keep data clean.
+### Can I scrape rentals and sales?
+Yes, you can collect rentals or sales by using a SeLoger search URL with the desired filters.
 
-### Can I scrape sales instead of rentals?
-Yes. Use a SeLoger sale search URL in `startUrl`.
+### How many listings can I collect?
+You can set `results_wanted` to the number of listings you need, while `max_pages` controls page depth.
 
-### Can I target specific cities or districts?
-Yes. Apply filters on SeLoger first, then use that URL as input.
+### Why are some fields missing?
+Some listings do not publish every field. Empty source values are removed to keep records clean.
+
+### Can I target a specific city or district?
+Yes, filter the search on SeLoger first, then use the resulting URL as `startUrl`.
+
+### Does the actor remove duplicate listings?
+Yes, listing IDs are tracked during the run so repeated records are skipped.
+
+---
+
+## Support
+
+For issues or feature requests, contact support through the Apify Console.
+
+### Resources
+
+- [Apify Documentation](https://docs.apify.com/)
+- [API Reference](https://docs.apify.com/api/v2)
+- [Scheduling Runs](https://docs.apify.com/schedules)
 
 ---
 
 ## Legal Notice
 
-Use this actor in accordance with SeLoger terms, local laws, and data protection regulations. You are responsible for how you collect, store, and use the extracted data.
+This actor is designed for legitimate data collection purposes. Users are responsible for ensuring compliance with website terms of service and applicable laws. Use collected data responsibly and respect privacy requirements.
