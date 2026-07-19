@@ -1,7 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 
 import { Actor, log } from 'apify';
-import { gotScraping } from 'got-scraping';
+import { Impit } from 'impit';
 
 const DEFAULT_START_URL =
     'https://www.seloger.com/classified-search?distributionTypes=Rent&estateTypes=Apartment&locations=AD02FR1';
@@ -16,20 +16,7 @@ const HEADER_PROFILES = [
     {
         name: 'desktop-chrome',
         headers: {
-            'user-agent':
-                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36',
             accept: 'application/json',
-            'accept-language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
-            origin: BASE_URL,
-        },
-    },
-    {
-        name: 'ios-safari',
-        headers: {
-            'user-agent':
-                'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1',
-            accept: 'application/json',
-            'accept-language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
             origin: BASE_URL,
         },
     },
@@ -259,6 +246,8 @@ function isBlockedResponse(statusCode, body) {
     return statusCode === 403 && /Please enable JS|captcha-delivery|DataDome|datadome/i.test(body || '');
 }
 
+let impitClient;
+
 function sleep(ms) {
     return new Promise((resolve) => {
         setTimeout(resolve, ms);
@@ -274,7 +263,6 @@ async function requestJson(url, { method = 'GET', json, referer, proxyConfigurat
 
     for (let attempt = 1; attempt <= REQUEST_RETRIES; attempt += 1) {
         const profile = HEADER_PROFILES[(attempt - 1) % HEADER_PROFILES.length];
-        const proxyUrl = await getProxyUrl(proxyConfiguration, attempt);
         const headers = {
             ...profile.headers,
             referer,
@@ -283,33 +271,45 @@ async function requestJson(url, { method = 'GET', json, referer, proxyConfigurat
             headers['content-type'] = 'application/json; charset=utf-8';
         }
 
-        try {
-            const response = await gotScraping(url, {
-                method,
-                json,
-                proxyUrl,
-                http2: false,
-                useHeaderGenerator: false,
-                throwHttpErrors: false,
-                headers,
-                timeout: { request: 20_000 },
-            });
+        let client = impitClient;
 
-            const body = response.body || '';
-            if (response.statusCode === 200) {
+        if (attempt > 1 && proxyConfiguration) {
+            const retryProxyUrl = await getProxyUrl(proxyConfiguration, attempt);
+            if (retryProxyUrl) {
+                client = new Impit({
+                    browser: 'chrome',
+                    ignoreTlsErrors: true,
+                    proxyUrl: retryProxyUrl,
+                });
+            }
+        }
+
+        try {
+            const fetchOptions = {
+                method,
+                headers,
+            };
+            if (method === 'POST' && json) {
+                fetchOptions.body = JSON.stringify(json);
+            }
+
+            const response = await client.fetch(url, fetchOptions);
+            const text = response.ok ? await response.text() : '';
+
+            if (response.ok) {
                 try {
-                    return JSON.parse(body);
+                    return JSON.parse(text);
                 } catch (error) {
                     lastError = new Error(`${label} returned invalid JSON: ${error.message}`);
-                    log.warning(`${label} returned malformed JSON. Preview: ${body.slice(0, 220)}`);
+                    log.warning(`${label} returned malformed JSON. Preview: ${text.slice(0, 220)}`);
                 }
             } else {
-                const blocked = isBlockedResponse(response.statusCode, body);
+                const blocked = isBlockedResponse(response.status, text);
                 lastError = new Error(
-                    `${label} returned status ${response.statusCode}${blocked ? ' with anti-bot challenge' : ''}. Preview: ${body.slice(0, 220)}`,
+                    `${label} returned status ${response.status}${blocked ? ' with anti-bot challenge' : ''}. Preview: ${text.slice(0, 220)}`,
                 );
-                if (!shouldRetry(response.statusCode, lastError) && !blocked) {
-                    log.warning(`${label} failed with non-retryable status ${response.statusCode}: ${body.slice(0, 220)}`);
+                if (!shouldRetry(response.status, lastError) && !blocked) {
+                    log.warning(`${label} failed with non-retryable status ${response.status}: ${text.slice(0, 220)}`);
                     return undefined;
                 }
             }
@@ -317,7 +317,7 @@ async function requestJson(url, { method = 'GET', json, referer, proxyConfigurat
             lastError = error;
         }
 
-        log.warning(`${label} failed (attempt ${attempt}/${REQUEST_RETRIES}, profile ${profile.name}): ${lastError.message}`);
+        log.warning(`${label} failed (attempt ${attempt}/${REQUEST_RETRIES}): ${lastError.message}`);
         if (attempt < REQUEST_RETRIES) {
             await sleep(750 * attempt ** 2);
         }
@@ -444,6 +444,13 @@ try {
     const detailsEndpointTemplate = discoveryConfig.detailsEndpointTemplate || `${BASE_URL}/classifiedList/{comma-separated-ids}`;
     const criteria = parseSearchCriteria(initialUrl);
     const proxyConfiguration = await createProxyConfiguration();
+
+    const initialProxyUrl = proxyConfiguration ? await getProxyUrl(proxyConfiguration, 1) : undefined;
+    impitClient = new Impit({
+        browser: 'chrome',
+        ignoreTlsErrors: true,
+        ...(initialProxyUrl && { proxyUrl: initialProxyUrl }),
+    });
 
     log.info(`Using direct API criteria: ${JSON.stringify(criteria)}`);
     log.info(`Run limits: resultsWanted=${resultsWanted}, maxPages=${maxPages}.`);

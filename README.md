@@ -224,20 +224,29 @@ Connect your data with:
 
 ## Frequently Asked Questions
 
-### Can I scrape rentals and sales?
-Yes, you can collect rentals or sales by using a SeLoger search URL with the desired filters.
+### Can I scrape both rental and sale listings from SeLoger?
+You can collect either type by using a SeLoger search URL with the desired filters. The actor reads the distribution type from the URL parameters.
 
-### How many listings can I collect?
-You can set `results_wanted` to the number of listings you need, while `max_pages` controls page depth.
+### How many listings can I collect in a single run?
+Set `results_wanted` to your target count while `max_pages` limits how many search result pages the actor visits. For large collections, increase both values.
 
-### Why are some fields missing?
-Some listings do not publish every field. Empty source values are removed to keep records clean.
+### Why are some fields missing from the output?
+Some listings do not publish every fact, floorplan, phone number, or address. Empty source values are automatically removed to keep your dataset clean and consistent.
 
-### Can I target a specific city or district?
-Yes, filter the search on SeLoger first, then use the resulting URL as `startUrl`.
+### Can I target a specific city, district, or region?
+Filter the search on SeLoger first using city, district, property type, or price range, then copy the resulting URL as `startUrl`.
 
-### Does the actor remove duplicate listings?
-Yes, listing IDs are tracked during the run so repeated records are skipped.
+### How does the actor prevent duplicate records?
+Listing IDs are tracked throughout the run. If the same listing appears on multiple pages, only the first copy is saved.
+
+### Does this work with Apify Proxy?
+Apify Proxy is supported and recommended when you run at larger scale. Configure it through the `proxyConfiguration` input object.
+
+### What is the difference between `results_wanted` and `max_pages`?
+`results_wanted` is your target record count. `max_pages` is a safety limit that stops pagination after a set number of pages regardless of the count.
+
+### How are prices formatted in the output?
+Prices appear as raw numeric values and as formatted strings. Modifier fields like rental period or charges label are included when available.
 
 ---
 
