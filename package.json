@@ -1,25 +1,27 @@
 {
-  "name": "seloger-com-scraper",
-  "version": "1.0.0",
-  "description": "SeLoger.com property listings scraper.",
-  "type": "module",
-  "dependencies": {
+    "name": "seloger-com-scraper",
+    "version": "1.0.0",
+    "description": "SeLoger.com property listings scraper.",
+    "type": "module",
+"dependencies": {
     "apify": "^3.7.0",
-    "impit": "^0.14.2"
+    "impit": "^0.14.2",
+    "patchright": "^1.60.0",
+    "tough-cookie": "^6.0.2"
   },
-  "devDependencies": {
-    "@apify/eslint-config": "^2.0.6",
-    "eslint": "^9.39.1",
-    "eslint-config-prettier": "^10.1.8"
-  },
-  "scripts": {
-    "start": "node src/main.js",
-    "format": "prettier --write .",
-    "format:check": "prettier --check .",
-    "lint": "eslint",
-    "lint:fix": "eslint --fix",
-    "test": "echo \"No tests defined\""
-  },
-  "author": "Shahid Irfan",
-  "license": "ISC"
+    "devDependencies": {
+        "@apify/eslint-config": "^2.0.6",
+        "eslint": "^9.39.1",
+        "eslint-config-prettier": "^10.1.8"
+    },
+    "scripts": {
+        "start": "node src/main.js",
+        "format": "prettier --write .",
+        "format:check": "prettier --check .",
+        "lint": "eslint",
+        "lint:fix": "eslint --fix",
+        "test": "echo \"No tests defined\""
+    },
+    "author": "Shahid Irfan",
+    "license": "ISC"
 }
