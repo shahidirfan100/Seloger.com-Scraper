@@ -1,34 +1,39 @@
-import { readdir, readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { Actor, log } from 'apify';
 import { Impit } from 'impit';
 import { chromium } from 'patchright';
 import { CookieJar } from 'tough-cookie';
 
+const BASE_URL = 'https://www.seloger.com';
 const DEFAULT_START_URL =
     'https://www.seloger.com/classified-search?distributionTypes=Rent&estateTypes=Apartment&locations=AD02FR1';
-
-const SEARCH_API_URL = 'https://www.seloger.com/serp-bff/search';
-const BASE_URL = 'https://www.seloger.com';
-const PAGE_SIZE = 30;
-const REQUEST_RETRIES = 3;
+const SEARCH_ENDPOINT = '/serp-bff/search';
+const DETAILS_ENDPOINT = '/classifiedList';
+const PAGE_SIZE = 100;
+const MAX_DETAIL_BATCH = 60;
+const MAX_REQUEST_ATTEMPTS = 4;
+const MAX_SESSION_REFRESHES = 2;
+const NAVIGATION_TIMEOUT_MS = 60000;
+const CHALLENGE_TIMEOUT_MS = 45000;
+const CHALLENGE_POLL_MS = 2000;
 const RETRYABLE_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
-
-const HEADER_PROFILES = [
-    {
-        name: 'desktop-chrome',
-        headers: {
-            accept: 'application/json, text/plain, */*',
-            'accept-language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
-            origin: BASE_URL,
-            'sec-ch-ua': '"Chromium";v="142", "Google Chrome";v="142", "Not:A-Brand";v="24"',
-            'sec-ch-ua-mobile': '?0',
-            'sec-ch-ua-platform': '"Windows"',
-            'sec-fetch-site': 'same-origin',
-            'sec-fetch-mode': 'cors',
-            'sec-fetch-dest': 'empty',
-        },
-    },
+const CHROME_PROFILE_MAP = [
+    [151, 'chrome151'],
+    [142, 'chrome142'],
+    [136, 'chrome136'],
+    [131, 'chrome131'],
+    [125, 'chrome125'],
+    [124, 'chrome124'],
+    [116, 'chrome116'],
+    [110, 'chrome110'],
+    [107, 'chrome107'],
+    [104, 'chrome104'],
+    [101, 'chrome101'],
+    [100, 'chrome100'],
 ];
 
 await Actor.init();
@@ -37,22 +42,51 @@ const input = (await Actor.getInput()) || {};
 const {
     startUrl,
     start_url: startUrlLegacy,
-    results_wanted: resultsWantedRaw = 20,
-    max_pages: maxPagesRaw = 10,
+    results_wanted: resultsWantedRaw,
+    max_pages: maxPagesRaw,
     proxyConfiguration: proxyConfig,
 } = input;
 
 const initialUrl = normalizeStartUrl(startUrl || startUrlLegacy) || DEFAULT_START_URL;
-const resultsWanted = toPositiveInteger(resultsWantedRaw, 20);
-const maxPages = toPositiveInteger(maxPagesRaw, 10);
+const resultsWanted = toPositiveInteger(resultsWantedRaw, 20, 100000);
+const maxPages = toPositiveInteger(maxPagesRaw, 10, 500);
 const seenIds = new Set();
 
 let totalSaved = 0;
 let runError;
+let browserContext;
+let browserPage;
+let browserUserDataDir;
+let cookieJar;
+let impitClient;
+let impitProfile = 'chrome';
+let sessionFingerprint;
+let embeddedSerpData;
+let searchCriteria;
+let paginationParam = 'page';
+let proxyConfiguration;
+let currentProxyUrl;
+let sessionRefreshCount = 0;
+let consecutiveBrowserFallbacks = 0;
+let preferBrowser = false;
 
-function toPositiveInteger(value, fallback) {
+function toPositiveInteger(value, fallback, maximum) {
     const parsed = Number.parseInt(String(value), 10);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+    if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+    return Math.min(parsed, maximum);
+}
+
+function sleep(ms) {
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
+}
+
+function summarizeText(value, maxLength = 160) {
+    return String(value || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, maxLength);
 }
 
 function normalizeStartUrl(value) {
@@ -62,9 +96,14 @@ function normalizeStartUrl(value) {
     if (!trimmed) return undefined;
 
     try {
-        return new URL(trimmed, BASE_URL).href;
+        const parsed = new URL(trimmed, BASE_URL);
+        if (!/(^|\.)seloger\.com$/i.test(parsed.hostname)) {
+            log.warning(`Unsupported start URL host, using the default SeLoger search instead: ${parsed.hostname}`);
+            return undefined;
+        }
+        return parsed.href;
     } catch {
-        log.warning(`Invalid start URL provided, using default search URL instead: ${trimmed.slice(0, 160)}`);
+        log.warning(`Invalid start URL provided, using the default SeLoger search instead: ${trimmed.slice(0, 160)}`);
         return undefined;
     }
 }
@@ -90,6 +129,42 @@ function getPathValueCaseInsensitive(object, path) {
     return path.split('.').reduce((current, key) => getObjectValueCaseInsensitive(current, key), object);
 }
 
+function findClassifieds(data) {
+    const direct = getObjectValueCaseInsensitive(data, 'classifieds');
+    if (Array.isArray(direct)) return direct;
+
+    const nested = getPathValueCaseInsensitive(data, 'data.classifieds');
+    if (Array.isArray(nested)) {
+        log.warning('The search response used a nested data.classifieds envelope.');
+        return nested;
+    }
+
+    return undefined;
+}
+
+function normalizeDetailsResponse(data) {
+    if (Array.isArray(data)) return data;
+    if (!data || typeof data !== 'object') return undefined;
+
+    for (const key of ['classifieds', 'data', 'items', 'results', 'listings']) {
+        const value = getObjectValueCaseInsensitive(data, key);
+        if (Array.isArray(value)) {
+            log.warning(`The details response used a ${key} envelope.`);
+            return value;
+        }
+    }
+
+    for (const key of ['classifieds', 'items', 'results', 'listings']) {
+        const nested = getPathValueCaseInsensitive(data, `data.${key}`);
+        if (Array.isArray(nested)) {
+            log.warning(`The details response used a data.${key} envelope.`);
+            return nested;
+        }
+    }
+
+    return undefined;
+}
+
 function cleanData(value) {
     if (value === null || value === undefined || value === '') return undefined;
 
@@ -106,6 +181,37 @@ function cleanData(value) {
     }
 
     return value;
+}
+
+function normalizeDistributionType(value) {
+    const normalized = String(value || '').toLowerCase();
+    if (normalized === 'rent' || normalized === 'location') return 'Rent';
+    if (normalized === 'buy' || normalized === 'achat') return 'Buy';
+    return value;
+}
+
+function normalizeEstateType(value) {
+    const normalized = String(value || '').toLowerCase();
+    const mapping = new Map([
+        ['apartment', 'Apartment'],
+        ['appartement', 'Apartment'],
+        ['appartements', 'Apartment'],
+        ['house', 'House'],
+        ['maison', 'House'],
+        ['maisons', 'House'],
+        ['plot', 'Plot'],
+        ['terrain', 'Plot'],
+        ['terrains', 'Plot'],
+        ['parking', 'Parking'],
+        ['parkings', 'Parking'],
+        ['office', 'Office'],
+        ['bureau', 'Office'],
+        ['bureaux', 'Office'],
+        ['trading', 'Trading'],
+        ['commerce', 'Trading'],
+        ['commerces', 'Trading'],
+    ]);
+    return mapping.get(normalized) || value;
 }
 
 function parseSearchCriteria(url) {
@@ -136,17 +242,21 @@ function parseSearchCriteria(url) {
     const path = parsed.pathname.toLowerCase();
     const pathSegments = path.split('/').filter(Boolean);
     let distributionFromPath;
-    if (pathSegments.includes('location')) {
+    if (pathSegments.includes('location') || pathSegments.includes('locations') || pathSegments.includes('louer')) {
         distributionFromPath = 'Rent';
-    } else if (pathSegments.includes('achat')) {
+    } else if (pathSegments.includes('achat') || pathSegments.includes('vente')) {
         distributionFromPath = 'Buy';
     }
 
     const estateTypeMap = new Map([
         ['appartement', 'Apartment'],
+        ['appartements', 'Apartment'],
         ['maison', 'House'],
+        ['maisons', 'House'],
         ['terrain', 'Plot'],
+        ['terrains', 'Plot'],
         ['parking', 'Parking'],
+        ['parkings', 'Parking'],
         ['bureau', 'Office'],
         ['bureaux', 'Office'],
         ['commerce', 'Trading'],
@@ -158,8 +268,8 @@ function parseSearchCriteria(url) {
         pathSegments.find((segment) => /^ad\d+fr\d+$/i.test(segment))?.toUpperCase();
 
     const criteria = {
-        distributionTypes: getAll('distributionTypes'),
-        estateTypes: getAll('estateTypes'),
+        distributionTypes: getAll('distributionTypes').map(normalizeDistributionType),
+        estateTypes: getAll('estateTypes').map(normalizeEstateType),
         location: {
             placeIds: getAll('locations').map((id) => id.toUpperCase()),
         },
@@ -179,47 +289,19 @@ function parseSearchCriteria(url) {
     if (criteria.distributionTypes.length === 0) criteria.distributionTypes = ['Rent'];
     if (criteria.estateTypes.length === 0) criteria.estateTypes = ['Apartment'];
     if (criteria.location.placeIds.length === 0) {
-        log.warning('Could not detect SeLoger place ID from URL. Falling back to default SeLoger search criteria.');
+        log.warning(
+            'Could not detect a SeLoger place ID from the start URL. Using the default SeLoger search criteria.',
+        );
         return parseSearchCriteria(DEFAULT_START_URL);
     }
     if (
         criteria.projectTypes.length === 0 &&
-        criteria.distributionTypes.some((type) => type.toLowerCase() === 'rent')
+        criteria.distributionTypes.some((type) => String(type).toLowerCase() === 'rent')
     ) {
         criteria.projectTypes = ['Flatsharing', 'Stock'];
     }
 
     return criteria;
-}
-
-async function readApiDiscoveryConfig() {
-    try {
-        const files = await readdir('.');
-        const discoveryFile = files.find((file) => file.toLowerCase() === 'api_discovery.md');
-        if (!discoveryFile) return {};
-
-        const content = await readFile(discoveryFile, 'utf8');
-        const lines = content.split(/\r?\n/);
-        const config = {};
-
-        for (const line of lines) {
-            const endpointMatch = line.match(/^\s*-\s*endpoint\s*:\s*`?([^`]+?)`?\s*$/i);
-            if (endpointMatch) {
-                config.searchApiUrl = endpointMatch[1].trim();
-                continue;
-            }
-
-            const detailsMatch = line.match(/^\s*-\s*details\s+endpoint\s*:\s*`?([^`]+?)`?\s*$/i);
-            if (detailsMatch) {
-                config.detailsEndpointTemplate = detailsMatch[1].trim();
-            }
-        }
-
-        return config;
-    } catch (error) {
-        log.warning(`Could not read API discovery file, using built-in endpoints: ${error.message}`);
-        return {};
-    }
 }
 
 function normalizeProxyConfiguration(config) {
@@ -237,346 +319,666 @@ function normalizeProxyConfiguration(config) {
 }
 
 async function createProxyConfiguration() {
-    if (!proxyConfig) return undefined;
+    if (!proxyConfig || typeof proxyConfig !== 'object') return undefined;
+
+    const normalized = normalizeProxyConfiguration(proxyConfig);
+    const hasCustomProxyUrls = Array.isArray(normalized.proxyUrls) && normalized.proxyUrls.length > 0;
+    if (!normalized.useApifyProxy && !hasCustomProxyUrls) return undefined;
 
     try {
-        return await Actor.createProxyConfiguration(normalizeProxyConfiguration(proxyConfig));
+        return await Actor.createProxyConfiguration(normalized);
     } catch (error) {
-        log.warning(`Could not initialize proxy configuration, continuing without proxy: ${error.message}`);
+        log.warning(`Could not initialize the proxy configuration, continuing without a proxy: ${error.message}`);
         return undefined;
     }
 }
 
-async function getProxyUrl(proxyConfiguration, attempt) {
-    if (!proxyConfiguration || typeof proxyConfiguration.newUrl !== 'function') return undefined;
+async function getProxyUrl(configuration, attempt) {
+    if (!configuration || typeof configuration.newUrl !== 'function') return undefined;
 
     try {
-        const sessionId = `seloger_${Date.now()}_${attempt}_${Math.random().toString(36).slice(2, 8)}`;
-        return await proxyConfiguration.newUrl(sessionId);
+        return await configuration.newUrl(`seloger_${attempt}_${randomUUID().slice(0, 8)}`);
     } catch (error) {
-        log.warning(`Could not create proxy URL, continuing without proxy for this request: ${error.message}`);
+        log.warning(`Could not create a proxy URL, continuing without a proxy for this request: ${error.message}`);
         return undefined;
     }
+}
+
+function toPlaywrightProxy(proxyUrl) {
+    if (!proxyUrl) return undefined;
+
+    try {
+        const parsed = new URL(proxyUrl);
+        return {
+            server: `${parsed.protocol}//${parsed.host}`,
+            ...(parsed.username ? { username: decodeURIComponent(parsed.username) } : {}),
+            ...(parsed.password ? { password: decodeURIComponent(parsed.password) } : {}),
+        };
+    } catch (error) {
+        log.warning(`Could not parse the proxy URL for the browser session: ${error.message}`);
+        return undefined;
+    }
+}
+
+async function buildCookieJar(cookies) {
+    const jar = new CookieJar();
+
+    for (const cookie of cookies) {
+        if (!cookie?.name || cookie.value === undefined) continue;
+
+        let domain = '.seloger.com';
+        if (cookie.domain) {
+            domain = cookie.domain.startsWith('.') ? cookie.domain : `.${cookie.domain}`;
+        }
+        const parts = [`${cookie.name}=${cookie.value}`, `Domain=${domain}`, `Path=${cookie.path || '/'}`];
+        if (cookie.expires && cookie.expires > 0) {
+            parts.push(`Expires=${new Date(cookie.expires * 1000).toUTCString()}`);
+        }
+        if (cookie.secure) parts.push('Secure');
+        if (cookie.httpOnly) parts.push('HttpOnly');
+
+        try {
+            await jar.setCookie(parts.join('; '), `${BASE_URL}/`);
+        } catch {
+            // Ignore cookies that cannot be imported.
+        }
+    }
+
+    return jar;
+}
+
+function formatAcceptLanguage(languages) {
+    if (!Array.isArray(languages) || languages.length === 0) return 'fr-FR,fr;q=0.9,en;q=0.8';
+
+    return languages
+        .map((language, index) => {
+            if (index === 0) return language;
+            const quality = Math.max(0.1, 1 - index * 0.1).toFixed(1);
+            return `${language};q=${quality}`;
+        })
+        .join(',');
+}
+
+function pickImpitProfile(userAgent) {
+    const major = Number.parseInt(String(userAgent).match(/Chrome\/(\d+)/)?.[1] || '', 10);
+    if (!Number.isFinite(major)) return 'chrome';
+
+    const match = CHROME_PROFILE_MAP.find(([minimum]) => major >= minimum);
+    return match ? match[1] : 'chrome';
+}
+
+function createImpitClient(proxyUrl) {
+    const options = {
+        browser: impitProfile,
+        cookieJar,
+        ...(proxyUrl ? { proxyUrl } : {}),
+    };
+
+    try {
+        return new Impit(options);
+    } catch (error) {
+        log.warning(
+            `Impit profile ${impitProfile} could not be used, falling back to the default Chrome profile: ${error.message}`,
+        );
+        impitProfile = 'chrome';
+        return new Impit({ ...options, browser: 'chrome' });
+    }
+}
+
+function buildRequestHeaders(method) {
+    const headers = {
+        accept: '*/*',
+        'accept-language': formatAcceptLanguage(sessionFingerprint?.languages),
+        'user-agent': sessionFingerprint?.userAgent || '',
+        origin: BASE_URL,
+        referer: initialUrl,
+    };
+
+    if (sessionFingerprint?.reducedBrands) headers['sec-ch-ua'] = sessionFingerprint.reducedBrands;
+    if (sessionFingerprint?.mobile) headers['sec-ch-ua-mobile'] = sessionFingerprint.mobile;
+    if (sessionFingerprint?.platform) headers['sec-ch-ua-platform'] = JSON.stringify(sessionFingerprint.platform);
+    if (sessionFingerprint?.platformVersion) {
+        headers['sec-ch-ua-platform-version'] = JSON.stringify(sessionFingerprint.platformVersion);
+    }
+    if (sessionFingerprint?.architecture) headers['sec-ch-ua-arch'] = JSON.stringify(sessionFingerprint.architecture);
+    if (sessionFingerprint?.bitness) headers['sec-ch-ua-bitness'] = JSON.stringify(sessionFingerprint.bitness);
+    if (sessionFingerprint?.model !== undefined) headers['sec-ch-ua-model'] = JSON.stringify(sessionFingerprint.model);
+    if (sessionFingerprint?.fullBrands) headers['sec-ch-ua-full-version-list'] = sessionFingerprint.fullBrands;
+    if (sessionFingerprint?.deviceMemory) headers['sec-ch-device-memory'] = sessionFingerprint.deviceMemory;
+    if (method === 'POST') headers['content-type'] = 'application/json';
+
+    return headers;
+}
+
+async function closeBrowser() {
+    if (browserContext) {
+        try {
+            await browserContext.close();
+        } catch {
+            // The browser may already be closed.
+        }
+        browserContext = undefined;
+        browserPage = undefined;
+    }
+
+    if (browserUserDataDir) {
+        try {
+            await rm(browserUserDataDir, { recursive: true, force: true });
+        } catch {
+            // Temporary profile directories can be removed later by the operating system.
+        }
+        browserUserDataDir = undefined;
+    }
+}
+
+async function readFingerprint(page) {
+    return page.evaluate(async () => {
+        const { userAgentData } = navigator;
+        let highEntropy = {};
+
+        if (userAgentData?.getHighEntropyValues) {
+            try {
+                highEntropy = await userAgentData.getHighEntropyValues([
+                    'architecture',
+                    'bitness',
+                    'model',
+                    'platformVersion',
+                    'uaFullVersion',
+                    'fullVersionList',
+                ]);
+            } catch {
+                highEntropy = {};
+            }
+        }
+
+        const brands = Array.isArray(userAgentData?.brands) ? userAgentData.brands : [];
+        const fullList = Array.isArray(highEntropy.fullVersionList) ? highEntropy.fullVersionList : [];
+        const fullVersionByBrand = new Map(fullList.map((entry) => [entry.brand, entry.version]));
+        const buildBrandList = (lookup) =>
+            brands
+                .map((entry) => {
+                    const version = lookup ? lookup.get(entry.brand) || entry.version : entry.version;
+                    return `${JSON.stringify(entry.brand)};v="${version}"`;
+                })
+                .join(', ');
+
+        return {
+            userAgent: navigator.userAgent,
+            languages:
+                Array.isArray(navigator.languages) && navigator.languages.length > 0
+                    ? [...navigator.languages]
+                    : [navigator.language],
+            reducedBrands: buildBrandList(),
+            fullBrands: buildBrandList(fullVersionByBrand),
+            mobile: userAgentData?.mobile ? '?1' : '?0',
+            platform: userAgentData?.platform || 'Windows',
+            platformVersion: highEntropy.platformVersion || '',
+            architecture: highEntropy.architecture || '',
+            bitness: highEntropy.bitness || '',
+            model: highEntropy.model || '',
+            deviceMemory: navigator.deviceMemory ? String(navigator.deviceMemory) : '',
+        };
+    });
+}
+
+function extractEmbeddedSerpData(html) {
+    if (!html || typeof html !== 'string') return undefined;
+
+    const ufrnMatch = html.match(/window\[["']__UFRN_FETCHER__["']\]\s*=\s*JSON\.parse\("((?:[^"\\]|\\.)*)"\)/);
+
+    if (ufrnMatch) {
+        try {
+            const decoded = JSON.parse(`"${ufrnMatch[1]}"`);
+            const parsed = JSON.parse(decoded);
+            const serpData = parsed?.data?.['classified-serp-data'];
+            if (serpData && Array.isArray(serpData.classifieds)) return serpData;
+        } catch {
+            // Continue to the Next.js payload check.
+        }
+    }
+
+    const nextDataMatch = html.match(/<script[^>]+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+    if (nextDataMatch) {
+        try {
+            const parsed = JSON.parse(nextDataMatch[1]);
+            const serialized = JSON.stringify(parsed);
+            const nested = JSON.parse(serialized)?.props?.pageProps?.['classified-serp-data'];
+            if (nested && Array.isArray(nested.classifieds)) return nested;
+        } catch {
+            // No usable embedded search payload.
+        }
+    }
+
+    return undefined;
+}
+
+function normalizeEmbeddedSerpData(serpData) {
+    if (!serpData || !Array.isArray(serpData.classifieds)) return undefined;
+
+    const ids = [];
+    const records = new Map();
+
+    for (const entry of serpData.classifieds) {
+        if (typeof entry === 'string') {
+            ids.push(entry);
+            const record = serpData.classifiedsData?.[entry];
+            if (record) records.set(entry, record);
+        } else if (entry && typeof entry === 'object' && entry.id) {
+            ids.push(entry.id);
+            records.set(entry.id, entry);
+        }
+    }
+
+    if (ids.length === 0) return undefined;
+
+    return {
+        ids,
+        records,
+        page: Number.isFinite(serpData.page) ? serpData.page : undefined,
+        pageSize: ids.length,
+        totalCount: Number.isFinite(serpData.totalCount) ? serpData.totalCount : undefined,
+    };
+}
+
+function buildSearchPayload(pageNumber, size = PAGE_SIZE) {
+    return {
+        criteria: searchCriteria,
+        paging: {
+            page: pageNumber,
+            size,
+            order: 'Default',
+        },
+    };
+}
+
+async function fetchViaBrowser({ method, path, payload }) {
+    if (!browserPage || browserPage.isClosed()) return undefined;
+
+    try {
+        return await browserPage.evaluate(
+            async ({ requestMethod, requestPath, requestPayload }) => {
+                try {
+                    const response = await fetch(requestPath, {
+                        method: requestMethod,
+                        ...(requestMethod === 'POST' ? { headers: { 'content-type': 'application/json' } } : {}),
+                        ...(requestPayload ? { body: JSON.stringify(requestPayload) } : {}),
+                    });
+                    const text = await response.text();
+                    let json;
+                    try {
+                        json = JSON.parse(text);
+                    } catch {
+                        json = null;
+                    }
+                    return {
+                        status: response.status,
+                        json,
+                        textLength: text.length,
+                        preview: json === null ? text.slice(0, 160) : '',
+                    };
+                } catch (error) {
+                    return { status: 0, error: error.message };
+                }
+            },
+            { requestMethod: method, requestPath: path, requestPayload: payload },
+        );
+    } catch (error) {
+        log.warning(`Browser request failed: ${error.message}`);
+        return undefined;
+    }
+}
+
+async function syncCookiesFromBrowser() {
+    if (!browserContext || preferBrowser) return;
+
+    try {
+        const cookies = await browserContext.cookies(BASE_URL);
+        if (!Array.isArray(cookies) || cookies.length === 0) return;
+        cookieJar = await buildCookieJar(cookies);
+        impitClient = createImpitClient(currentProxyUrl);
+    } catch (error) {
+        log.warning(`Could not refresh cookies from the browser session: ${error.message}`);
+    }
+}
+
+async function requestViaBrowser({ method, path, payload, label, expectArray = false }) {
+    const result = await fetchViaBrowser({ method, path, payload });
+
+    if (result?.status >= 200 && result.status < 300 && result.json !== null) {
+        if (expectArray && !Array.isArray(result.json)) {
+            log.warning(`${label} browser fallback returned a non-array JSON response.`);
+            return undefined;
+        }
+        await syncCookiesFromBrowser();
+        log.warning(`${label} served through the browser fallback.`);
+        return result.json;
+    }
+
+    if (result?.status === 403) {
+        log.warning(`${label} browser fallback was blocked (HTTP 403).`);
+    } else if (result?.error) {
+        log.warning(`${label} browser fallback failed: ${result.error}`);
+    } else if (result?.status) {
+        log.warning(`${label} browser fallback returned HTTP ${result.status}.`);
+    }
+
+    return undefined;
 }
 
 function isBlockedResponse(statusCode, responseHeaders, body) {
-    if (statusCode !== 403) return false;
+    if (!statusCode) return false;
 
     const datadomeHeader = String(responseHeaders?.get?.('x-datadome') || '').toLowerCase();
     if (datadomeHeader === 'protected') return true;
 
-    return /Please enable JS|captcha-delivery|DataDome|datadome|interstitial/i.test(body || '');
+    return /captcha-delivery|Please enable JS|geo\.captcha-delivery/i.test(body || '');
 }
 
-let cookieJar;
-let impitClient;
-let activeFingerprint;
-let searchApiUrl;
-let criteria;
-
-function sleep(ms) {
-    return new Promise((resolve) => {
-        setTimeout(resolve, ms);
-    });
-}
-
-function shouldRetry(statusCode, error) {
-    return (
-        RETRYABLE_STATUS_CODES.has(statusCode) ||
-        /timeout|timed out|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up/i.test(error?.message || '')
+function isRetryableError(error) {
+    return /timeout|timed out|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|socket hang up|Failed to connect|Connection reset|network|fetch failed|aborted/i.test(
+        error?.message || '',
     );
 }
 
-function createImpitClient(proxyUrl) {
-    return new Impit({
-        browser: 'chrome',
-        ignoreTlsErrors: true,
-        cookieJar,
-        ...(proxyUrl && { proxyUrl }),
-    });
+function getRetryDelay(attempt, headers) {
+    const retryAfter = headers?.get?.('retry-after');
+    if (retryAfter) {
+        const seconds = Number(retryAfter);
+        if (Number.isFinite(seconds) && seconds > 0) return Math.min(seconds * 1000, 15000);
+
+        const date = Date.parse(retryAfter);
+        if (Number.isFinite(date)) return Math.min(Math.max(0, date - Date.now()), 15000);
+    }
+
+    return Math.min(1000 * attempt + Math.round(Math.random() * 400), 8000);
 }
 
-async function warmUpSession(client, label = 'Session') {
+async function requestImpit({ method, path, payload }) {
+    const url = path.startsWith('http') ? path : `${BASE_URL}${path}`;
+    const response = await impitClient.fetch(url, {
+        method,
+        headers: buildRequestHeaders(method),
+        ...(payload ? { body: JSON.stringify(payload) } : {}),
+        timeout: 30000,
+    });
+    const text = await response.text();
+
+    return { status: response.status, headers: response.headers, text };
+}
+
+async function startSession() {
+    const session = await acquireBrowserSession();
+    browserContext = session.context;
+    browserPage = session.page;
+    browserUserDataDir = session.userDataDir;
+    sessionFingerprint = session.fingerprint;
+    cookieJar = session.cookieJar;
+    embeddedSerpData = session.embeddedSerpData;
+    currentProxyUrl = session.proxyUrl;
+    impitProfile = pickImpitProfile(sessionFingerprint.userAgent);
+    impitClient = createImpitClient(currentProxyUrl);
+    consecutiveBrowserFallbacks = 0;
+    preferBrowser = false;
+    paginationParam = await discoverPaginationParam(session.page);
+
+    log.info(
+        `Session ready | chrome=${sessionFingerprint.userAgent.match(/Chrome\/([\d.]+)/)?.[1] || 'unknown'} | impit=${impitProfile} | pagination=${paginationParam} | embedded=${embeddedSerpData?.ids.length || 0} listings.`,
+    );
+}
+
+async function refreshSession(reason) {
+    if (sessionRefreshCount >= MAX_SESSION_REFRESHES) {
+        log.warning(`Session refresh limit reached (${MAX_SESSION_REFRESHES}).`);
+        return false;
+    }
+
+    sessionRefreshCount += 1;
+    log.warning(`Refreshing session (${sessionRefreshCount}/${MAX_SESSION_REFRESHES}): ${reason}`);
+    await closeBrowser();
+
+    if (proxyConfiguration) {
+        currentProxyUrl = await getProxyUrl(proxyConfiguration, sessionRefreshCount + 1);
+    }
+
     try {
-        const response = await client.fetch(initialUrl, { timeout: 30000 });
-        await response.text();
-        const jarCookies = await cookieJar.getCookieString(BASE_URL);
-        const hasDataDome = jarCookies.toLowerCase().includes('datadome');
-        log.info(
-            `${label} warm-up returned status ${response.status} (datadome cookie ${hasDataDome ? 'acquired' : 'missing'}).`,
-        );
-        return hasDataDome;
+        await startSession();
+        return true;
     } catch (error) {
-        log.warning(`${label} warm-up failed: ${error.message}`);
+        log.error(`Session refresh failed: ${error.message}`);
         return false;
     }
 }
 
-async function refreshSessionForNewIp(client, proxyUrl, targetApiUrl, searchCriteria) {
-    if (typeof cookieJar.removeAllCookies === 'function') {
-        try {
-            await cookieJar.removeAllCookies();
-        } catch {
-            // Continue even if cookie clearing fails
-        }
-    }
-
-    const browserSession = await acquireSessionViaBrowser(proxyUrl, targetApiUrl, searchCriteria);
-    if (browserSession.acquired) {
-        return true;
-    }
-    return warmUpSession(client);
-}
-
-async function acquireSessionViaBrowser(proxyUrl, targetApiUrl, searchCriteria) {
-    let context;
-    try {
-        context = await chromium.launchPersistentContext('./user_data', {
-            channel: 'chrome',
-            headless: false,
-            noViewport: true,
-            ...(proxyUrl && { proxy: { server: proxyUrl } }),
-        });
-
-        await context.clearCookies();
-
-        const page = await context.newPage();
-
-        await page.route('**/*', (route) => {
-            const type = route.request().resourceType();
-            const url = route.request().url();
-            if (
-                ['image', 'font', 'media'].includes(type) ||
-                /google-analytics|googletagmanager|doubleclick|scorecardresearch|quantcast/i.test(url)
-            ) {
-                return route.abort();
-            }
-            return route.continue();
-        });
-
-        await page.goto(initialUrl, { waitUntil: 'domcontentloaded', timeout: 90000 });
-
-        const challengeResolved = await page
-            .waitForFunction(() => !window.location.href.includes('captcha-delivery'), {
-                timeout: 45000,
-                polling: 1000,
-            })
-            .then(() => true)
-            .catch(() => false);
-
-        if (!challengeResolved) {
-            log.warning('Browser could not auto-solve the DataDome challenge; falling back to HTTP warm-up.');
-            return { acquired: false, verified: false };
-        }
-
-        await page.waitForLoadState('networkidle', { timeout: 30000 }).catch(() => {});
-
-        const cookies = await context.cookies(BASE_URL);
-        const datadomeCookie = cookies.find((cookie) => cookie.name.toLowerCase() === 'datadome' && cookie.value);
-        if (!datadomeCookie) {
-            log.warning('Browser solved the challenge but no datadome cookie was found; falling back to HTTP warm-up.');
-            return { acquired: false, verified: false };
-        }
-
-        for (const cookie of cookies) {
-            try {
-                const domain = cookie.domain.startsWith('.') ? cookie.domain : `.${cookie.domain}`;
-                const cookieString = [
-                    `${cookie.name}=${cookie.value}`,
-                    `Domain=${domain}`,
-                    `Path=${cookie.path || '/'}`,
-                    ...(cookie.expires && cookie.expires > 0
-                        ? [`Expires=${new Date(cookie.expires * 1000).toUTCString()}`]
-                        : []),
-                    ...(cookie.secure ? ['Secure'] : []),
-                ].join('; ');
-                await cookieJar.setCookie(cookieString, BASE_URL);
-            } catch {
-                // Ignore cookies that cannot be imported
-            }
-        }
-
-        activeFingerprint = await page
-            .evaluate(() => {
-                const { userAgent } = navigator;
-                let secChUa =
-                    navigator.userAgentData?.brands
-                        ?.map((brand) => `${JSON.stringify(brand.brand)};v="${brand.version}"`)
-                        .join(', ') || '';
-                if (!secChUa) {
-                    const chromeVersion = userAgent.match(/Chrome\/(\d+)/)?.[1];
-                    if (chromeVersion) {
-                        secChUa = `"Chromium";v="${chromeVersion}", "Google Chrome";v="${chromeVersion}", "Not(A:Brand";v="24"`;
-                    }
-                }
-                return {
-                    userAgent,
-                    secChUa,
-                    mobile: navigator.userAgentData?.mobile ? '?1' : '?0',
-                    platform: navigator.userAgentData?.platform || '',
-                };
-            })
-            .catch(() => ({ userAgent: undefined, secChUa: '', mobile: '?0', platform: '' }));
-
-        let verified = false;
-        if (targetApiUrl && searchCriteria) {
-            try {
-                const payload = {
-                    criteria: searchCriteria,
-                    paging: { page: 1, size: PAGE_SIZE, order: 'Default' },
-                };
-                const status = await page.evaluate(
-                    async (args) => {
-                        try {
-                            const response = await fetch(args.apiUrl, {
-                                method: 'POST',
-                                headers: {
-                                    accept: 'application/json, text/plain, */*',
-                                    'content-type': 'application/json; charset=utf-8',
-                                },
-                                body: JSON.stringify(args.payload),
-                            });
-                            return response.status;
-                        } catch {
-                            return 0;
-                        }
-                    },
-                    { apiUrl: targetApiUrl, payload },
-                );
-                verified = status === 200;
-            } catch {
-                verified = false;
-            }
-        }
-
-        log.info(
-            `Browser session acquired: challenge solved, ${cookies.length} cookies imported, API ${verified ? 'verified (200)' : 'not verified (fallback still proceeds)'}.`,
-        );
-        return { acquired: true, verified };
-    } catch (error) {
-        log.warning(`Browser-based session acquisition failed: ${error.message}`);
-        return { acquired: false, verified: false };
-    } finally {
-        if (context) {
-            await context.close().catch(() => {});
-        }
-    }
-}
-
-async function requestJson(url, { method = 'GET', json, referer, proxyConfiguration, label }) {
+async function requestJson({ method, path, payload, label, expectArray = false }) {
     let lastError;
-    let needsSessionRefresh = false;
 
-    for (let attempt = 1; attempt <= REQUEST_RETRIES; attempt += 1) {
-        const profile = HEADER_PROFILES[(attempt - 1) % HEADER_PROFILES.length];
-        const headers = {
-            ...profile.headers,
-            referer,
-        };
-        if (activeFingerprint) {
-            headers['user-agent'] = activeFingerprint.userAgent;
-            if (activeFingerprint.secChUa) headers['sec-ch-ua'] = activeFingerprint.secChUa;
-            if (activeFingerprint.mobile) headers['sec-ch-ua-mobile'] = activeFingerprint.mobile;
-            if (activeFingerprint.platform) headers['sec-ch-ua-platform'] = activeFingerprint.platform;
-        }
-        if (method === 'POST') {
-            headers['content-type'] = 'application/json; charset=utf-8';
-        }
-
-        let client = impitClient;
-        let newIpSession = false;
-        let retryProxyUrl;
-
-        if (attempt > 1 && proxyConfiguration) {
-            retryProxyUrl = await getProxyUrl(proxyConfiguration, attempt);
-            if (retryProxyUrl) {
-                client = createImpitClient(retryProxyUrl);
-                newIpSession = true;
-            }
-        }
-
-        if (needsSessionRefresh) {
-            if (newIpSession) {
-                await refreshSessionForNewIp(client, retryProxyUrl, searchApiUrl, criteria);
-            } else {
-                await warmUpSession(client);
-            }
-            needsSessionRefresh = false;
+    for (let attempt = 1; attempt <= MAX_REQUEST_ATTEMPTS; attempt += 1) {
+        if (preferBrowser && browserPage) {
+            const browserData = await requestViaBrowser({ method, path, payload, label, expectArray });
+            if (browserData !== undefined) return browserData;
+            log.warning(`${label} browser transport did not answer; retrying the API transport.`);
+            preferBrowser = false;
         }
 
         try {
-            const fetchOptions = {
-                method,
-                headers,
-            };
-            if (method === 'POST' && json) {
-                fetchOptions.body = JSON.stringify(json);
-            }
+            const { status, headers, text } = await requestImpit({ method, path, payload });
 
-            const response = await client.fetch(url, fetchOptions);
-            const text = await response.text();
-            const blocked = isBlockedResponse(response.status, response.headers, text);
-
-            if (response.ok) {
+            if (status >= 200 && status < 300) {
                 try {
-                    return JSON.parse(text);
+                    const data = JSON.parse(text);
+                    if (expectArray && !Array.isArray(data)) {
+                        lastError = new Error(`${label} returned a non-array JSON response`);
+                        log.warning(lastError.message);
+                        return undefined;
+                    }
+                    consecutiveBrowserFallbacks = 0;
+                    return data;
                 } catch (error) {
                     lastError = new Error(`${label} returned invalid JSON: ${error.message}`);
-                    log.warning(`${label} returned malformed JSON. Preview: ${text.slice(0, 220)}`);
-                }
-            } else {
-                lastError = new Error(
-                    `${label} returned status ${response.status}${blocked ? ' with anti-bot challenge' : ''}. Preview: ${text.slice(0, 220)}`,
-                );
-                if (blocked) {
-                    needsSessionRefresh = true;
-                } else if (!shouldRetry(response.status, lastError)) {
-                    log.warning(`${label} failed with non-retryable status ${response.status}: ${text.slice(0, 220)}`);
+                    log.warning(`${lastError.message}. Preview: ${summarizeText(text)}`);
                     return undefined;
                 }
             }
+
+            const blocked = isBlockedResponse(status, headers, text);
+            if (blocked) {
+                lastError = new Error(`${label} was blocked by anti-bot protection (HTTP ${status})`);
+                log.warning(lastError.message);
+
+                const browserData = await requestViaBrowser({ method, path, payload, label, expectArray });
+                if (browserData !== undefined) {
+                    consecutiveBrowserFallbacks += 1;
+                    if (consecutiveBrowserFallbacks >= 2) {
+                        preferBrowser = true;
+                        log.warning('Switching to the browser transport for the remaining requests.');
+                    }
+                    return browserData;
+                }
+
+                if (await refreshSession(lastError.message)) continue;
+                return undefined;
+            }
+
+            if ([400, 401, 404, 405, 422].includes(status)) {
+                log.warning(`${label} failed with non-retryable HTTP ${status}. Preview: ${summarizeText(text)}`);
+                return undefined;
+            }
+
+            if (!RETRYABLE_STATUS_CODES.has(status)) {
+                log.warning(`${label} failed with HTTP ${status}. Preview: ${summarizeText(text)}`);
+                return undefined;
+            }
+
+            lastError = new Error(`${label} returned HTTP ${status}`);
+            if (attempt >= MAX_REQUEST_ATTEMPTS) break;
+            const delay = getRetryDelay(attempt, headers);
+            log.warning(`${label} retry ${attempt}/${MAX_REQUEST_ATTEMPTS} after HTTP ${status} in ${delay}ms.`);
+            await sleep(delay);
         } catch (error) {
             lastError = error;
-        }
-
-        log.warning(`${label} failed (attempt ${attempt}/${REQUEST_RETRIES}): ${lastError.message}`);
-        if (attempt < REQUEST_RETRIES) {
-            await sleep(750 * attempt ** 2);
+            if (!isRetryableError(error)) {
+                log.warning(`${label} failed: ${error.message}`);
+                break;
+            }
+            if (attempt >= MAX_REQUEST_ATTEMPTS) break;
+            const delay = getRetryDelay(attempt);
+            log.warning(
+                `${label} retry ${attempt}/${MAX_REQUEST_ATTEMPTS} after error: ${error.message} (waiting ${delay}ms).`,
+            );
+            await sleep(delay);
         }
     }
 
-    log.warning(`${label} skipped after ${REQUEST_RETRIES} failed attempts: ${lastError?.message || 'Unknown error'}`);
+    const browserData = await requestViaBrowser({ method, path, payload, label, expectArray });
+    if (browserData !== undefined) return browserData;
+
+    log.warning(`${label} skipped: ${lastError?.message || 'unknown error'}`);
     return undefined;
 }
 
-async function fetchSearchPage(searchCriteria, pageNumber, proxyConfiguration, apiUrl) {
-    const payload = {
-        criteria: searchCriteria,
-        paging: {
-            page: pageNumber,
-            size: PAGE_SIZE,
-            order: 'Default',
-        },
-    };
-
-    return requestJson(apiUrl, {
-        method: 'POST',
-        json: payload,
-        referer: initialUrl,
-        proxyConfiguration,
-        label: `Search API page ${pageNumber}`,
-    });
+async function discoverPaginationParam(page) {
+    try {
+        const param = await page.evaluate(() => {
+            const candidates = new Set();
+            for (const anchor of document.querySelectorAll('a[href]')) {
+                const href = anchor.getAttribute('href');
+                if (!href) continue;
+                try {
+                    const url = new URL(href, window.location.origin);
+                    for (const key of url.searchParams.keys()) {
+                        if (/^(page|p|searchpage|pagenumber)$/i.test(key)) candidates.add(key);
+                    }
+                } catch {
+                    // Ignore malformed links.
+                }
+            }
+            return [...candidates][0] || 'page';
+        });
+        return param;
+    } catch {
+        return 'page';
+    }
 }
 
-async function fetchClassifiedList(ids, proxyConfiguration, detailsEndpointTemplate) {
-    const url = /\{comma-separated-ids\}/i.test(detailsEndpointTemplate)
-        ? detailsEndpointTemplate.replace(/\{comma-separated-ids\}/i, ids.join(','))
-        : `${BASE_URL}/classifiedList/${ids.join(',')}`;
-    return requestJson(url, {
-        referer: initialUrl,
-        proxyConfiguration,
-        label: `Classified list for ${ids.length} IDs`,
+async function fetchEmbeddedSearchPage(pageNumber) {
+    if (!browserPage || browserPage.isClosed()) return undefined;
+
+    try {
+        const url = new URL(initialUrl);
+        url.searchParams.set(paginationParam, String(pageNumber));
+        log.warning(`Trying the browser navigation fallback for search page ${pageNumber}.`);
+        await browserPage.goto(url.href, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
+
+        const solved = await waitForChallenge(browserPage, { requireSearchPayload: true });
+        if (!solved) {
+            log.warning(`The browser navigation fallback did not load search page ${pageNumber}.`);
+            return undefined;
+        }
+
+        const html = await browserPage.content();
+        const embedded = normalizeEmbeddedSerpData(extractEmbeddedSerpData(html));
+        if (!embedded) {
+            log.warning(`The browser navigation fallback did not contain listing data for page ${pageNumber}.`);
+            return undefined;
+        }
+        if (embedded.page !== undefined && embedded.page !== pageNumber) {
+            log.warning(
+                `The browser navigation fallback loaded page ${embedded.page} instead of page ${pageNumber}. The pagination parameter may have changed.`,
+            );
+            return undefined;
+        }
+
+        await syncCookiesFromBrowser();
+        return embedded;
+    } catch (error) {
+        log.warning(`The browser navigation fallback failed for page ${pageNumber}: ${error.message}`);
+        return undefined;
+    }
+}
+
+async function fetchSearchPage(pageNumber) {
+    const payload = buildSearchPayload(pageNumber);
+    const data = await requestJson({
+        method: 'POST',
+        path: SEARCH_ENDPOINT,
+        payload,
+        label: `Search page ${pageNumber}`,
     });
+
+    if (data && typeof data === 'object') {
+        const classifieds = findClassifieds(data);
+        if (Array.isArray(classifieds)) {
+            const totalCountValue = getObjectValueCaseInsensitive(data, 'totalCount');
+            return {
+                ids: classifieds
+                    .map(
+                        (item) =>
+                            getObjectValueCaseInsensitive(item, 'id') || (typeof item === 'string' ? item : undefined),
+                    )
+                    .filter(Boolean),
+                records: new Map(),
+                pageSize: PAGE_SIZE,
+                totalCount: Number.isFinite(totalCountValue) ? totalCountValue : undefined,
+            };
+        }
+
+        log.warning(
+            `Search page ${pageNumber} did not contain a classifieds array. Keys: ${Object.keys(data).slice(0, 12).join(', ')}`,
+        );
+    }
+
+    if (pageNumber === 1 && embeddedSerpData) {
+        log.warning('Using the embedded search payload from the browser session for page 1.');
+        return embeddedSerpData;
+    }
+
+    return fetchEmbeddedSearchPage(pageNumber);
+}
+
+async function fetchDetailsBatch(ids) {
+    const data = await requestJson({
+        method: 'GET',
+        path: `${DETAILS_ENDPOINT}/${ids.join(',')}`,
+        label: `Details batch (${ids.length} listings)`,
+    });
+
+    return normalizeDetailsResponse(data);
+}
+
+async function fetchDetails(ids, embeddedRecords) {
+    if (!Array.isArray(ids) || ids.length === 0) return [];
+
+    const results = [];
+
+    for (let index = 0; index < ids.length; index += MAX_DETAIL_BATCH) {
+        const batch = ids.slice(index, index + MAX_DETAIL_BATCH);
+        const data = await fetchDetailsBatch(batch);
+
+        if (Array.isArray(data) && data.length > 0) {
+            results.push(...data);
+            continue;
+        }
+
+        if (batch.length > 1) {
+            const splitAt = Math.ceil(batch.length / 2);
+            log.warning(`Details batch of ${batch.length} failed; splitting into smaller batches.`);
+            const left = await fetchDetails(batch.slice(0, splitAt), embeddedRecords);
+            const right = await fetchDetails(batch.slice(splitAt), embeddedRecords);
+            results.push(...left, ...right);
+            continue;
+        }
+
+        const [listingId] = batch;
+        const embeddedRecord = embeddedRecords?.get(listingId);
+        if (embeddedRecord) {
+            results.push(embeddedRecord);
+            log.warning(`Used the embedded record for listing ${listingId}.`);
+        } else {
+            log.warning(`Skipped listing ${listingId}; no details were returned.`);
+        }
+    }
+
+    return results;
 }
 
 function getFactValue(facts, type) {
@@ -667,108 +1069,229 @@ function mapListing(listing, { pageNumber, totalCount, searchUrl }) {
     };
 }
 
-try {
-    const discoveryConfig = await readApiDiscoveryConfig();
-    searchApiUrl = normalizeStartUrl(discoveryConfig.searchApiUrl) || SEARCH_API_URL;
-    const detailsEndpointTemplate =
-        discoveryConfig.detailsEndpointTemplate || `${BASE_URL}/classifiedList/{comma-separated-ids}`;
-    criteria = parseSearchCriteria(initialUrl);
-    const proxyConfiguration = await createProxyConfiguration();
+async function acquireBrowserSession() {
+    const attempts = [
+        { headless: false, label: 'headful-search', warmup: false, rotateProxy: false },
+        { headless: false, label: 'headful-home-first', warmup: true, rotateProxy: true },
+        { headless: true, label: 'headless-fallback', warmup: false, rotateProxy: true, launchErrorOnly: true },
+    ];
+    let lastError;
+    let lastLaunchError;
 
-    const initialProxyUrl = proxyConfiguration ? await getProxyUrl(proxyConfiguration, 1) : undefined;
-    cookieJar = new CookieJar();
-    impitClient = createImpitClient(initialProxyUrl);
+    for (let attemptIndex = 0; attemptIndex < attempts.length; attemptIndex += 1) {
+        const attempt = attempts[attemptIndex];
 
-    log.info(`Using direct API criteria: ${JSON.stringify(criteria)}`);
-    log.info(`Run limits: resultsWanted=${resultsWanted}, maxPages=${maxPages}.`);
+        if (attempt.launchErrorOnly && !lastLaunchError) continue;
 
-    const browserSession = await acquireSessionViaBrowser(initialProxyUrl, searchApiUrl, criteria);
-    if (browserSession.acquired) {
-        log.info(
-            `Session warm-up via browser: challenge solved (API ${browserSession.verified ? 'verified with 200' : 'not verified'}).`,
-        );
-    } else {
-        await warmUpSession(impitClient, 'Session');
+        let context;
+        let userDataDir;
+        let browserLaunched = false;
+
+        if (attempt.rotateProxy && proxyConfiguration) {
+            currentProxyUrl = await getProxyUrl(proxyConfiguration, sessionRefreshCount + attemptIndex + 2);
+        }
+
+        try {
+            userDataDir = await mkdtemp(join(tmpdir(), 'seloger-browser-'));
+            const proxy = toPlaywrightProxy(currentProxyUrl);
+            context = await chromium.launchPersistentContext(userDataDir, {
+                channel: 'chrome',
+                headless: attempt.headless,
+                noViewport: true,
+                locale: 'fr-FR',
+                timezoneId: 'Europe/Paris',
+                args: ['--disable-dev-shm-usage'],
+                ...(proxy ? { proxy } : {}),
+            });
+            browserLaunched = true;
+
+            const page = context.pages()[0] || (await context.newPage());
+            page.setDefaultTimeout(NAVIGATION_TIMEOUT_MS);
+
+            await page.route('**/*', (route) => {
+                const resourceType = route.request().resourceType();
+                const url = route.request().url();
+                if (
+                    ['image', 'font', 'media'].includes(resourceType) ||
+                    /google-analytics|googletagmanager|doubleclick|scorecardresearch|quantcast|ekonsilio/i.test(url)
+                ) {
+                    return route.abort();
+                }
+                return route.continue();
+            });
+
+            if (attempt.warmup) {
+                log.info('Warming up the SeLoger home page before opening the search results.');
+                await page.goto(BASE_URL, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
+                await waitForChallenge(page, { requireSearchPayload: false });
+            }
+
+            await page.goto(initialUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
+            const solved = await waitForChallenge(page, { requireSearchPayload: true });
+            if (!solved) {
+                throw new Error('the SeLoger challenge was not solved in time');
+            }
+
+            const cookies = await context.cookies(BASE_URL);
+            const hasDataDomeCookie = cookies.some((cookie) => cookie.name === 'datadome' && cookie.value);
+            if (!hasDataDomeCookie) {
+                throw new Error('the session cookie was not issued');
+            }
+
+            const fingerprint = await readFingerprint(page);
+            const html = await page.content();
+            const embeddedSerpDataValue = normalizeEmbeddedSerpData(extractEmbeddedSerpData(html));
+            const jar = await buildCookieJar(cookies);
+
+            log.info(
+                `Browser session acquired (${attempt.label}) | cookies=${cookies.length} | embedded=${
+                    embeddedSerpDataValue?.ids.length || 0
+                }.`,
+            );
+
+            return {
+                context,
+                page,
+                userDataDir,
+                fingerprint,
+                cookieJar: jar,
+                embeddedSerpData: embeddedSerpDataValue,
+                proxyUrl: currentProxyUrl,
+            };
+        } catch (error) {
+            lastError = error;
+            if (!browserLaunched) lastLaunchError = error;
+            log.warning(`Browser session attempt (${attempt.label}) failed: ${error.message}`);
+
+            if (context) {
+                try {
+                    await context.close();
+                } catch {
+                    // The browser may already be closed.
+                }
+            }
+            if (userDataDir) {
+                try {
+                    await rm(userDataDir, { recursive: true, force: true });
+                } catch {
+                    // Temporary profile directories can be removed later.
+                }
+            }
+
+            await sleep(2500);
+        }
     }
 
+    throw new Error(
+        `Could not establish a SeLoger browser session: ${
+            lastError?.message || 'unknown error'
+        }. If this persists, configure a residential proxy and retry.`,
+    );
+}
+
+async function waitForChallenge(page, { requireSearchPayload }) {
+    const deadline = Date.now() + CHALLENGE_TIMEOUT_MS;
+    let reloaded = false;
+
+    while (Date.now() < deadline) {
+        let html = '';
+        try {
+            html = await page.content();
+        } catch {
+            html = '';
+        }
+
+        const blocked = /captcha-delivery|Please enable JS|geo\.captcha-delivery/i.test(html);
+        const hasSearchPayload = /__UFRN_FETCHER__|classified-serp-data/.test(html);
+        const ready =
+            html.length > 50000 && !blocked && (requireSearchPayload ? hasSearchPayload : html.length > 100000);
+        if (ready) return true;
+
+        if (blocked && !reloaded && Date.now() > deadline - CHALLENGE_TIMEOUT_MS + 15000) {
+            reloaded = true;
+            log.info('Reloading the page once to refresh the SeLoger session.');
+            try {
+                await page.reload({ waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS });
+            } catch {
+                // The next poll will report whether the page recovered.
+            }
+        }
+
+        await sleep(CHALLENGE_POLL_MS);
+    }
+
+    return false;
+}
+
+async function run() {
+    searchCriteria = parseSearchCriteria(initialUrl);
+    proxyConfiguration = await createProxyConfiguration();
+    currentProxyUrl = proxyConfiguration ? await getProxyUrl(proxyConfiguration, 1) : undefined;
+
+    log.info(`Starting SeLoger collection | results=${resultsWanted} | max_pages=${maxPages} | source=${initialUrl}`);
+    log.info(`Search criteria: ${JSON.stringify(searchCriteria)}`);
+
+    await startSession();
+
+    let stopReason = 'max_pages';
+
     for (let pageNumber = 1; pageNumber <= maxPages && totalSaved < resultsWanted; pageNumber += 1) {
-        log.info(`Fetching search page ${pageNumber}...`);
-        const searchData = await fetchSearchPage(criteria, pageNumber, proxyConfiguration, searchApiUrl);
-        if (!searchData || typeof searchData !== 'object') {
-            log.warning(`Skipping search page ${pageNumber} because the search response was empty or malformed.`);
+        log.info(`Fetching search page ${pageNumber}.`);
+        const searchPage = await fetchSearchPage(pageNumber);
+
+        if (!searchPage) {
+            log.warning(`Skipping search page ${pageNumber} because the response was empty or malformed.`);
             continue;
         }
 
-        const totalCountValue = getObjectValueCaseInsensitive(searchData, 'totalCount');
-        const totalCount = Number.isFinite(totalCountValue) ? totalCountValue : undefined;
-        const classifieds = getObjectValueCaseInsensitive(searchData, 'classifieds');
-        if (!Array.isArray(classifieds)) {
-            log.warning(
-                `Skipping search page ${pageNumber}; expected classifieds array but found keys: ${Object.keys(searchData).join(', ')}`,
-            );
-            continue;
-        }
-
-        const ids = classifieds
-            .map((item) => getObjectValueCaseInsensitive(item, 'id'))
-            .filter((id) => id && !seenIds.has(id));
-
-        const skippedIds = classifieds.length - ids.length;
-        if (skippedIds > 0) {
-            log.warning(`Skipped ${skippedIds} duplicate or missing listing IDs on page ${pageNumber}.`);
-        }
-
-        log.info(`Search page ${pageNumber} returned ${ids.length} new listing IDs.`);
-        if (ids.length === 0) {
-            continue;
+        if (searchPage.ids.length === 0) {
+            log.info('No more listings were returned. Stopping pagination.');
+            stopReason = 'no_more_results';
+            break;
         }
 
         const remaining = resultsWanted - totalSaved;
-        let details = await fetchClassifiedList(ids.slice(0, remaining), proxyConfiguration, detailsEndpointTemplate);
-        if (!Array.isArray(details) || details.length === 0) {
-            log.warning(`Batched classified details failed for page ${pageNumber}; retrying items individually.`);
-            const individualDetails = [];
-            for (const id of ids.slice(0, remaining)) {
-                const singleDetail = await fetchClassifiedList([id], proxyConfiguration, detailsEndpointTemplate);
-                if (Array.isArray(singleDetail) && singleDetail.length > 0) {
-                    individualDetails.push(...singleDetail);
-                } else {
-                    log.warning(`Skipped listing ${id}; details response was empty or malformed.`);
-                }
-            }
-            details = individualDetails;
-        }
+        const ids = searchPage.ids.slice(0, remaining);
+        log.info(`Search page ${pageNumber} returned ${searchPage.ids.length} listing IDs.`);
 
-        if (!Array.isArray(details) || details.length === 0) {
-            log.warning(`No classified details available for page ${pageNumber}.`);
+        const details = await fetchDetails(ids, searchPage.records);
+        if (details.length === 0) {
+            log.warning(`No listing details were available for search page ${pageNumber}.`);
             continue;
         }
 
         const records = [];
+
         for (const listing of details) {
             if (totalSaved + records.length >= resultsWanted) break;
 
             if (!listing || typeof listing !== 'object') {
-                log.warning(`Skipped malformed listing on page ${pageNumber}.`);
+                log.warning(`Skipped a malformed listing on page ${pageNumber}.`);
                 continue;
             }
 
             const listingId = getObjectValueCaseInsensitive(listing, 'id');
             if (!listingId || seenIds.has(listingId)) {
-                log.warning(`Skipped duplicate or missing listing ID on page ${pageNumber}.`);
+                log.warning(`Skipped a duplicate or missing listing ID on page ${pageNumber}.`);
                 continue;
             }
 
             let cleaned;
             try {
-                cleaned = cleanData(mapListing(listing, { pageNumber, totalCount, searchUrl: initialUrl }));
+                cleaned = cleanData(
+                    mapListing(listing, {
+                        pageNumber,
+                        totalCount: searchPage.totalCount,
+                        searchUrl: initialUrl,
+                    }),
+                );
             } catch (error) {
                 log.warning(`Skipped listing ${listingId}; mapping failed: ${error.message}`);
                 continue;
             }
 
             if (!cleaned || Object.keys(cleaned).length === 0) {
-                log.warning(`Skipped listing ${listingId}; mapped record was empty.`);
+                log.warning(`Skipped listing ${listingId}; the mapped record was empty.`);
                 continue;
             }
 
@@ -777,7 +1300,7 @@ try {
         }
 
         if (records.length === 0) {
-            log.info(`No complete, non-duplicate records to save on page ${pageNumber}.`);
+            log.info(`No new complete records to save on page ${pageNumber}.`);
             continue;
         }
 
@@ -785,13 +1308,32 @@ try {
         totalSaved += records.length;
         log.info(`Saved ${records.length} listings from page ${pageNumber} (${totalSaved}/${resultsWanted}).`);
 
-        if (ids.length < PAGE_SIZE) break;
+        const effectivePageSize = searchPage.pageSize || PAGE_SIZE;
+
+        if (searchPage.ids.length < effectivePageSize) {
+            stopReason = 'last_page';
+            break;
+        }
+        if (Number.isFinite(searchPage.totalCount) && pageNumber * effectivePageSize >= searchPage.totalCount) {
+            stopReason = 'total_reached';
+            break;
+        }
     }
+
+    if (totalSaved >= resultsWanted) stopReason = 'results_wanted';
+
+    return stopReason;
+}
+
+try {
+    const stopReason = await run();
+    log.info(`Finished. Saved ${totalSaved} listings. Stop reason: ${stopReason}.`);
 } catch (error) {
     runError = error;
     log.error(`Run failed: ${error.stack || error.message}`);
 } finally {
-    log.info(`Finished. Saved ${totalSaved} listings.`);
+    await closeBrowser();
+
     if (runError) {
         await Actor.fail(runError.message);
     } else {

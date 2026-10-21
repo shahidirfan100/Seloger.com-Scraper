@@ -7,8 +7,9 @@
         "startUrl": {
             "title": "Start URL",
             "type": "string",
-            "description": "SeLoger search URL to scrape.",
+            "description": "SeLoger search URL to scrape. Copy the URL after applying your filters on SeLoger.",
             "editor": "textfield",
+            "default": "https://www.seloger.com/classified-search?distributionTypes=Rent&estateTypes=Apartment&locations=AD02FR1",
             "prefill": "https://www.seloger.com/classified-search?distributionTypes=Rent&estateTypes=Apartment&locations=AD02FR1"
         },
         "results_wanted": {
@@ -17,16 +18,14 @@
             "description": "Maximum number of listings to collect.",
             "minimum": 1,
             "default": 20,
-            "prefill": 20,
             "editor": "number"
         },
         "max_pages": {
             "title": "Maximum pages",
             "type": "integer",
-            "description": "Safety cap on number of paginated result pages.",
+            "description": "Safety cap on the number of paginated result pages.",
             "minimum": 1,
             "default": 10,
-            "prefill": 3,
             "editor": "number"
         },
         "proxyConfiguration": {
@@ -34,9 +33,7 @@
             "type": "object",
             "description": "Optional proxy settings. Enable Apify Proxy if your runs face blocking.",
             "editor": "proxy",
-            "prefill": {
-                "useApifyProxy": false
-            }
+            "default": {}
         }
     },
     "required": [],
