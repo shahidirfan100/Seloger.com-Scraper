@@ -674,7 +674,7 @@ async function run() {
     let stopReason = 'max_pages';
 
     for (let pageNumber = 1; pageNumber <= maxPages && totalSaved < resultsWanted; pageNumber += 1) {
-        log.info(`Fetching search page ${pageNumber}.`);
+        log.debug(`Fetching search page ${pageNumber}.`);
         let searchPage = await fetchSearchPage(pageNumber);
         if (!searchPage && sessionRefreshCount < MAX_SESSION_REFRESHES) {
             if (await refreshSession(`search page ${pageNumber} could not be loaded`)) {
@@ -695,7 +695,7 @@ async function run() {
 
         const remaining = resultsWanted - totalSaved;
         const ids = searchPage.ids.slice(0, remaining);
-        log.info(`Search page ${pageNumber} returned ${searchPage.ids.length} listing IDs.`);
+        log.debug(`Search page ${pageNumber} returned ${searchPage.ids.length} listing IDs.`);
 
         const details = await fetchDetails(ids, searchPage.records);
         if (details.length === 0) {
