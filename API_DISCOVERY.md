@@ -1,132 +1,29 @@
 # SeLoger API Discovery
 
-Last verified: 2026-10-21
+Last verified: 2026-12-16
 
 This file records the request flow that the Actor actually uses. Read this before changing endpoints, headers, pagination, or session handling.
 
-## Selected API
+## Selected flow
 
-- Search endpoint: `POST https://www.seloger.com/serp-bff/search`
-- Details endpoint: `GET https://www.seloger.com/classifiedList/{comma-separated-ids}`
+- Start page: browser navigation to the submitted SeLoger search URL
+- Pagination: browser navigation with the `page` query parameter (`?page=2`, `?page=3`, ...)
+- Data source: the server-rendered `window["__UFRN_FETCHER__"]` payload in the search page HTML
+- Listing records: `data["classified-serp-data"].classifiedsData` (full listing records, 30 per search page)
+- Details fallback: `GET https://www.seloger.com/classifiedList/{comma-separated-ids}` from the browser page context, only for IDs missing from the embedded records
 - Authentication: no username, password, API key, or bearer token
-- Access gate: a valid DataDome session cookie plus request headers that match the browser session that created it
-- Search pagination: JSON body `paging.page`, `paging.size`, `paging.order`
-- Verified page size: 30, 60, and 100. The Actor uses 100.
-- Verified details batch size: 30 and 60. A 100-ID details request returned an HTTP 403 HTML response on Apify Cloud, so the Actor uses 60 and splits a failed batch automatically.
-- HTTP version: HTTP/2 through impit. No HTTP/3 requirement was observed.
-- Proxy: optional. When a proxy is supplied, the browser session and all API requests must use the same proxy URL because the session cookie is tied to that connection.
+- Access gate: a valid DataDome session cookie from a real Chrome session
+- Proxy: optional. When a proxy is supplied, the whole browser session uses one proxy URL because the session cookie is tied to that connection
 
-### Search request body
+## Search page payload
 
-```json
-{
-    "criteria": {
-        "distributionTypes": ["Rent"],
-        "estateTypes": ["Apartment"],
-        "location": {
-            "placeIds": ["AD02FR1"]
-        },
-        "projectTypes": ["Flatsharing", "Stock"]
-    },
-    "paging": {
-        "page": 1,
-        "size": 100,
-        "order": "Default"
-    }
-}
-```
-
-### Search response marker
-
-The response is JSON with `totalCount` and a `classifieds` array. Each entry contains an `id`.
-
-```json
-{
-    "totalCount": 82225,
-    "classifieds": [{ "id": "26SDG79ULQ55" }]
-}
-```
-
-### Details response marker
-
-The details endpoint returns a JSON array. Each record contains the full listing object, including:
-
-- Listing identity: `brand`, `id`, `status`, `hasAIEnrichment`, `metadata`, `url`, `portal`
-- Property facts: `hardFacts.title`, `hardFacts.keyfacts`, `hardFacts.facts`, `hardFacts.price`, `rawData`
-- Location: `location.address`, `location.isAddressPublished`, `tracking.region`
-- Provider: `provider.intermediaryCard`, `provider.profileUrl`, `provider.address`, `provider.publisherType`, `provider.isPrivateOwner`, `provider.phoneNumbers`
-- Media and tags: `gallery.images`, `gallery.floorplans`, `tags`, `energyClass`
-- Description: `mainDescription.headline`, `mainDescription.description`, `mainDescription.metadata.language`
-
-The Actor maps these fields into the existing output contract (up to 57 fields) without renaming existing output fields.
-
-## Why a browser session is required
-
-Direct requests to `www.seloger.com` without a DataDome cookie return HTTP 403 with a challenge page. A plain `impit` request with a desktop, iOS, Android, Firefox, or okhttp profile does not receive listing data.
-
-The working flow is:
-
-1. Open the configured search URL in a real Chrome session.
-2. Let the DataDome challenge resolve. In local testing this took about 9 to 12 seconds.
-3. Read the issued cookies, especially `datadome`.
-4. Read the browser's live user agent and client hints.
-5. Close the browser or keep it open for fallback calls.
-6. Send API requests with impit using the same cookie and the exact browser headers.
-
-The cookie alone is not sufficient. Headers must describe the same Chrome version as the session that created the cookie. A Chrome cookie used with an older impit Chrome profile, Firefox, iOS, or okhttp produced HTTP 403.
-
-## Verified profile matrix
-
-The browser was local Google Chrome 155.0.8059.85 on Windows. The cookie came from that browser. Each request used the same `POST /serp-bff/search` payload.
-
-| Transport | Profile | Headers | Result |
-|---|---|---|---|
-| impit | `chrome` | impit defaults | First request 200, second request 403 `x-datadome: protected` |
-| impit | `chrome` | exact Chrome 155 user agent and client hints | 200 on repeated requests |
-| impit | `chrome151` | exact Chrome 155 user agent and client hints | 200 on repeated requests |
-| impit | `chrome142` | exact Chrome 155 user agent and client hints | 200 in one run; separate run had a transient connection reset |
-| impit | `firefox144` | exact Chrome headers with Chrome cookie | 403 |
-| impit | `ios18` | iOS headers with Chrome cookie | 403 |
-| impit | `okhttp5` | Android headers with Chrome cookie | 403 |
-| browser page fetch | Chrome 155 | browser-managed | 200 for five search pages and four details batches |
-| impit | no cookie | n/a | 403 |
-
-Conclusion: use a Chrome-family impit profile selected from the live browser major version, and always send the live browser headers. Do not rotate to Firefox, iOS, or okhttp with a Chrome cookie.
-
-The installed impit 0.14.6 build supports `chrome100` through `chrome151`, `firefox128` through `firefox144`, `okhttp`, `okhttp3` through `okhttp5`, and `ios18`. Those names select different TLS and header versions within the same browser family; they do not change how the site treats a session. The representative tests above covered desktop Chrome, Firefox, Android okhttp, and iOS. Only Chrome-family profiles paired with headers from the same Chrome session returned data.
-
-## Candidate matrix
-
-| Candidate | Test result | Decision |
-|---|---|---|
-| `https://www.seloger.com/` | 403 DataDome challenge without a session | Rejected as a direct HTTP source |
-| `https://www.seloger.com/serp-bff/search` without a cookie | 403 DataDome challenge | Requires browser bootstrap |
-| `https://www.seloger.com/classifiedList/{ids}` without a cookie | 403 DataDome challenge | Requires browser bootstrap |
-| `https://www.seloger.com/serp-bff/search` with cookie and exact headers | 200 JSON with `totalCount` and `classifieds` | Selected for search |
-| `https://www.seloger.com/classifiedList/{ids}` with cookie and exact headers | 200 JSON array with full listing records | Selected for details |
-| `https://www.seloger.com/search-mfe-bff/v1/count` | 200 for count-only payloads; 400 when paging is included | Not used for pagination |
-| `https://www.seloger.com/search-mfe-bff/v1/search` | 404 | Rejected |
-| `https://www.seloger.com/search-mfe-bff/search` | 404 | Rejected |
-| `https://www.seloger.com/search-mfe-bff/v1/classifieds` | 404 | Rejected |
-| `https://www.seloger.com/classified-list/{id}` | 404 HTML | Rejected |
-| `https://www.seloger.com/classified-detail/{id}` | 404 HTML | Rejected |
-| `https://api.seloger.com/` | 403 DataDome challenge | Rejected |
-| `https://api.aviv-group.com/` | 404 KrakenD `no Route matched` | No public consumer route found |
-| `https://ws.seloger.com/` | DNS name does not resolve | Rejected |
-| `https://www.selogerneuf.com/` | 200 HTML, different new-build inventory | Not used for this Actor |
-| `https://www.seloger-bureaux-commerces.com/` | 200 HTML, different commercial inventory | Not used for this Actor |
-| iOS and Android user-agent probes on the public site | No direct JSON source; cookie mismatch produced 403 | Rejected |
-| Embedded `window["__UFRN_FETCHER__"]` data on the search page | Contains `classified-serp-data` with page IDs and full `classifiedsData` records | Used as a page-1 fallback |
-
-## Embedded page payload
-
-The search page includes:
+The search page HTML includes:
 
 ```js
 window["__UFRN_FETCHER__"] = JSON.parse("{...}");
 ```
 
-After parsing, the useful path is:
+Useful path after parsing:
 
 ```text
 data["classified-serp-data"]
@@ -134,46 +31,81 @@ data["classified-serp-data"]
 
 It contains:
 
-- `classifieds`: array of listing IDs for the rendered page
-- `classifiedsData`: object keyed by listing ID, with the same field shape as the details endpoint
-- `page`, `totalCount`, `searchModel`, `searchServiceModel`, and related display data
+- `page`: current page number (1-based; matches the `page` query parameter)
+- `totalCount`: total matching listings
+- `classifieds`: array of listing IDs for the rendered page (30 IDs on a full page)
+- `classifiedsData`: object keyed by listing ID with full records equivalent to the details endpoint
+- `searchModel`: parsed search criteria used by the site
 
-This payload is the fallback when the search API path or response shape changes. It represents one rendered page. The Actor can navigate the browser to the next page with the discovered pagination parameter and parse this payload, so it can continue paginating without the search API.
+Example record fields verified in `classifiedsData` on 2026-12-16:
+`rawData.price`, `rawData.surface.main`, `rawData.nbroom`, `rawData.nbbedroom`,
+`hardFacts.title`, `hardFacts.facts`, `hardFacts.price`, `location.address.*`,
+`tracking.region`, `provider.*`, `metadata.*`, `tags`, `energyClass`,
+`mainDescription.headline`, `mainDescription.description`, `gallery.images`.
+
+The Actor maps these fields into the existing output contract without renaming output fields.
+
+## Why the direct search API is no longer used
+
+- `POST https://www.seloger.com/serp-bff/search` returned HTTP 403 with `x-datadome: protected` on 2026-12-16, including when called by the real page's own client JavaScript during pagination.
+- Every 403 response rotated the `datadome` cookie; repeating the request kept returning 403.
+- The server-rendered search page with `?page=N` still returned HTTP 200 after the DataDome challenge and contained the full embedded records. Navigation is therefore both the primary and fallback transport.
+- `/serp-bff/analytics/*`, `/search-mfe-bff/*`, and `/serp-bff/places*` endpoints are site-internal and not needed by the Actor.
+- Old rejected candidates: `https://api.seloger.com/` (403), `https://api.aviv-group.com/` (404), `https://ws.seloger.com/` (DNS failure), `search-mfe-bff/v1/search` (404), `classified-list/{id}` (404), `classified-detail/{id}` (404).
+
+## DataDome challenge flow
+
+1. Open the search URL in a real Chrome session with a fresh temporary profile.
+2. The first navigation can return HTTP 403 challenge HTML (`geo.captcha-delivery.com` interstitial).
+3. DataDome's interstitial resolves and navigates the same page to the target URL with HTTP 200 (about 6 seconds locally and on Apify Cloud in December 2026 testing).
+4. Read cookies and require the `datadome` cookie, then parse the embedded payload from the final HTML.
+5. For later pages, navigate in the same browser session to the search URL with `page=N`; the server renders that page with its embedded payload.
+
+Important: polling `page.content()` while the DataDome device check is running kept the challenge unsolved in local tests, and reloading at 15 seconds reset it. The Actor waits for the 200 navigation response event and only then reads the HTML.
+
+## Verified profile and proxy matrix (2026-12-16)
+
+| Setup | Result |
+|---|---|
+| Local Chrome 158, no proxy, search page navigation | 200 after challenge; 30 embedded records |
+| Apify Cloud build 1.0.9 (Node 22.24, xvfb-run), no proxy, `{}` input | Succeeded, 20 records, ~7 seconds |
+| Apify Cloud build 1.0.9, `results_wanted: 60`, `max_pages: 3` | Succeeded, 60 records across 3 pages |
+| Local Apify Proxy datacenter group | 403 challenge did not auto-resolve |
+| Local Apify Proxy `RESIDENTIAL` + country `FR` | Succeeded, 20 records, same flow |
+| Local browser page fetch of `/classifiedList/{id}` | 200 JSON array |
+| Local browser page fetch of `POST /serp-bff/search` | 403 `x-datadome: protected` |
+| Local polling `page.content()` during challenge | Challenge remained unsolved after 60 seconds |
+| Local fixed wait, no polling during challenge | Challenge solved in about 6 seconds |
 
 ## Runtime request pattern
 
-1. Normalize the start URL and extract search criteria.
-2. Launch Chrome with a temporary profile. Use a headful session by default; headless Chrome was blocked by DataDome in testing.
-3. Navigate to the start URL and wait for the challenge to clear.
-4. Read cookies, the live user agent, `navigator.languages`, and the high-entropy client hints: architecture, bitness, model, platform version, and full version list.
-5. Derive the impit profile from the browser Chrome major version. Chrome 155 maps to `chrome151`.
-6. Build an impit client with the cookie jar and the same proxy URL used by the browser.
-7. Send API requests with the browser's exact `user-agent`, `sec-ch-ua*`, `sec-ch-device-memory`, `accept-language`, `origin`, and `referer` values.
-8. On a temporary network error, retry with bounded backoff.
-9. On a 403 anti-bot response, try the already-open browser page first. If that fails, refresh the session and retry.
-10. If the search API returns no usable `classifieds` array on page 1, use the embedded page payload.
-11. If the search API fails on any page, navigate the browser to the same search URL with the discovered pagination parameter and parse the embedded page payload.
-12. If a details batch fails, split it into smaller batches down to single IDs.
-13. Push each validated page batch immediately.
+1. Read input via `Actor.getInput()` (missing input falls back to the documented default search).
+2. Normalize the start URL (SeLoger host only; removes any `page` parameter so collection starts at page 1).
+3. Create the optional proxy configuration and one proxy URL for the session.
+4. Launch Chrome with a temporary profile (headful first; home-page warmup fallback; headless only if launch failed) using the same proxy URL.
+5. Navigate to the start URL and wait for the 200 navigation response after the DataDome challenge.
+6. Require the `datadome` cookie and parse page 1 embedded records.
+7. For each page up to `max_pages` and `results_wanted`, use embedded records first; fetch details from `/classifiedList/{ids}` in batches only for missing IDs.
+8. On a failed page load, refresh the session (bounded to 2 refreshes, with proxy rotation if configured) and retry the page once.
+9. Push each validated page batch to the dataset immediately; deduplicate listing IDs across pages.
+10. On terminal failure, log the cause and call `Actor.fail()`; on success, call `Actor.exit()`.
 
 ## Test notes
 
-- Browser bootstrap: 9 to 12 seconds locally; about 5 to 6 seconds on Apify Cloud.
-- Apify Cloud Chrome was version 156. The Actor selected the `chrome151` impit profile and the session worked.
-- Search page request through impit with exact headers: 270 to 700 ms.
-- Details batch of 30: about 700 ms, roughly 260 KB.
-- Details batch of 60: about 1000 ms, roughly 520 KB.
-- Details batch of 100: succeeded locally; returned an HTTP 403 HTML response on Apify Cloud. The Actor now uses 60-ID batches.
-- Search page size 100: 200 with 100 IDs.
-- Four consecutive search pages through impit: all 200.
-- Five consecutive search pages through the browser page: all 200.
-- Repeated API calls with a Chrome cookie and Chrome headers: 200.
-- Repeated API calls with a Chrome cookie and Firefox, iOS, or okhttp headers: 403.
-- Bare HTML navigation through impit returned 403 even with the cookie. Use the browser for navigation fallback.
-- Apify Cloud QA run with an empty input object: Succeeded, 20 records, about 6 seconds.
-- Apify Cloud run with `results_wanted: 120` and `max_pages: 3`: Succeeded, 120 records, about 8 seconds, using 60-ID details batches.
-- Browser navigation fallback test with the API path forced out of the flow: pages 1 and 2 each returned 30 embedded records, and the run saved 40 records. The pagination parameter `page` was detected and honored.
+- Local run: 20 records in a few seconds; 60 records across 2 pages in ~16 seconds.
+- Apify Cloud run 1.0.9: `{}` input Succeeded with 20 records (~7 seconds); 60-record run Succeeded with 60 unique records across pages 1-3.
+- Browser page size is 30 records; `max_pages` therefore caps collection at 30 × `max_pages` records.
+- Empty input local smoke run used the default search and Succeeded with 20 records.
+
+## Failure log
+
+| Date | Symptom | Cause | Fix |
+|---|---|---|---|
+| 2026-12-16 | Actor failed with `the SeLoger challenge was not solved in time` after opening the search page | `waitForChallenge` polled `page.content()` every 2 seconds during the DataDome device check and reloaded the page at 15 seconds, which reset the challenge | Wait for the HTTP 200 navigation response event; inspect HTML only after load; no reload |
+| 2026-12-16 | `POST /serp-bff/search` returned 403 with rotated `datadome` cookie, including from the browser page | DataDome now protects the search XHR; direct API path no longer works | Use server-rendered search pages with `?page=N` and embedded `classifiedsData` records; remove impit API transport |
+| 2026-12-16 | Apify SDK 4 `Actor.getInput()` threw `NOT_FOUND` when no local input existed | SDK 4 changed missing-input behavior | Catch `NOT_FOUND` and use the documented default search |
+| 2026-12-16 | Apify Proxy datacenter group stopped at a 403 challenge | DataDome blocks the datacenter proxy IP | Use `RESIDENTIAL` proxy group with country `FR` when a proxy is needed |
 
 ## Output contract
 
-The output field names and dataset structure are unchanged from the previous Actor version. The mapping removes empty values and never emits `null`, `undefined`, or empty strings.
+The output field names and dataset structure are unchanged. The mapping removes empty values and never emits `null`, `undefined`, or empty strings.

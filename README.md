@@ -141,8 +141,8 @@ Collect more listings while keeping a page safety limit:
 ```json
 {
     "startUrl": "https://www.seloger.com/classified-search?distributionTypes=Rent&estateTypes=Apartment&locations=AD02FR1",
-    "results_wanted": 300,
-    "max_pages": 6
+    "results_wanted": 150,
+    "max_pages": 5
 }
 ```
 
@@ -157,7 +157,8 @@ Collect sale listings with Apify Proxy enabled for a larger or repeated run:
     "max_pages": 5,
     "proxyConfiguration": {
         "useApifyProxy": true,
-        "apifyProxyGroups": ["RESIDENTIAL"]
+        "apifyProxyGroups": ["RESIDENTIAL"],
+        "apifyProxyCountry": "FR"
     }
 }
 ```
@@ -202,8 +203,8 @@ Collect sale listings with Apify Proxy enabled for a larger or repeated run:
 
 - Apply filters on SeLoger first, then copy the final search URL. The Actor reads the transaction type, property type, and location from that URL.
 - Start with `results_wanted: 20` to confirm the search returns the properties you expect before scaling up.
-- Increase `max_pages` when you collect several hundred listings. Each page contains up to 100 records.
-- Use a residential proxy for large or frequent runs. Keep the same proxy configuration for a whole run so the session stays consistent.
+- Increase `max_pages` when you collect several hundred listings. Each page contains up to 30 records.
+- Use a residential proxy for large or frequent runs. Keep the same proxy configuration for a whole run so the session stays consistent. Apify Proxy datacenter IPs are often challenged by SeLoger; the `RESIDENTIAL` group with country `FR` is the tested working option.
 - Some listings do not publish an exact address, phone number, floorplan, or energy rating. Empty values are removed from the output.
 - If a run returns no records, check that the search URL is a SeLoger search results page and that the location still has active listings.
 

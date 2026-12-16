@@ -31,7 +31,7 @@
         "proxyConfiguration": {
             "title": "Proxy configuration",
             "type": "object",
-            "description": "Optional proxy settings. Enable Apify Proxy if your runs face blocking.",
+            "description": "Optional proxy settings. If runs face anti-bot blocking, enable Apify Proxy with the RESIDENTIAL group (country FR works best).",
             "editor": "proxy",
             "default": {}
         }
