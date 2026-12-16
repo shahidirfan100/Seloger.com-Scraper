@@ -105,6 +105,8 @@ Important: polling `page.content()` while the DataDome device check is running k
 | 2026-12-16 | `POST /serp-bff/search` returned 403 with rotated `datadome` cookie, including from the browser page | DataDome now protects the search XHR; direct API path no longer works | Use server-rendered search pages with `?page=N` and embedded `classifiedsData` records; remove impit API transport |
 | 2026-12-16 | Apify SDK 4 `Actor.getInput()` threw `NOT_FOUND` when no local input existed | SDK 4 changed missing-input behavior | Catch `NOT_FOUND` and use the documented default search |
 | 2026-12-16 | Apify Proxy datacenter group stopped at a 403 challenge | DataDome blocks the datacenter proxy IP | Use `RESIDENTIAL` proxy group with country `FR` when a proxy is needed |
+| 2026-12-16 | Cloud build `3cF4lQSDmzslULCDt` logged SDK 3.7.0 and reloaded before timing out | The supplied log differs from this SDK 4 checkout. Actual cloud proxy use is unknown. | Verify the deployed build and startup log. Two local direct runs saved 200 distinct IDs each across seven pages for `AD02FR1` (rent, apartment, 10-page cap). |
+| 2026-12-16 | Invalid proxy URL still produced a successful direct run | Proxy setup errors returned `undefined` | Stop before browser launch if proxy setup fails. `npm test` checks failure and credential redaction. |
 
 ## Output contract
 

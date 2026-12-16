@@ -31,9 +31,11 @@
         "proxyConfiguration": {
             "title": "Proxy configuration",
             "type": "object",
-            "description": "Optional proxy settings. If runs face anti-bot blocking, enable Apify Proxy with the RESIDENTIAL group (country FR works best).",
+            "description": "No proxy by default. To use a French residential proxy, select Apify Proxy, the RESIDENTIAL group and country FR. Residential traffic costs extra.",
             "editor": "proxy",
-            "default": {}
+            "default": {
+                "useApifyProxy": false
+            }
         }
     },
     "required": [],

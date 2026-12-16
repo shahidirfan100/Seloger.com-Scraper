@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -172,26 +172,17 @@ async function createProxyConfiguration() {
     if (!normalized) return undefined;
 
     const hasCustomProxyUrls = Array.isArray(normalized.proxyUrls) && normalized.proxyUrls.length > 0;
-    if (normalized.useApifyProxy === false && !hasCustomProxyUrls) return undefined;
     if (!normalized.useApifyProxy && !hasCustomProxyUrls) return undefined;
 
-    try {
-        return await Actor.createProxyConfiguration(normalized);
-    } catch (error) {
-        log.warning(`Could not initialize the proxy configuration, continuing without a proxy: ${error.message}`);
-        return undefined;
-    }
+    const configuration = await Actor.createProxyConfiguration(normalized).catch(() => undefined);
+    if (!configuration) throw new Error('Proxy initialization failed. Check proxyConfiguration and proxy access.');
+    return configuration;
 }
 
-async function getProxyUrl(configuration, attempt) {
-    if (!configuration || typeof configuration.newUrl !== 'function') return undefined;
-
-    try {
-        return await configuration.newUrl(`seloger_${attempt}_${randomUUID().slice(0, 8)}`);
-    } catch (error) {
-        log.warning(`Could not create a proxy URL, continuing without a proxy for this request: ${error.message}`);
-        return undefined;
-    }
+async function getProxyUrl(configuration) {
+    const url = await configuration.newUrl().catch(() => undefined);
+    if (!url) throw new Error('Proxy URL unavailable. Stopping before browser launch.');
+    return url;
 }
 
 function toPlaywrightProxy(proxyUrl) {
@@ -204,9 +195,8 @@ function toPlaywrightProxy(proxyUrl) {
             ...(parsed.username ? { username: decodeURIComponent(parsed.username) } : {}),
             ...(parsed.password ? { password: decodeURIComponent(parsed.password) } : {}),
         };
-    } catch (error) {
-        log.warning(`Could not parse the proxy URL for the browser session: ${error.message}`);
-        return undefined;
+    } catch {
+        throw new Error('Invalid proxy URL or credential encoding.');
     }
 }
 
@@ -386,7 +376,7 @@ async function refreshSession(reason) {
     await closeBrowser();
 
     if (proxyConfiguration) {
-        currentProxyUrl = await getProxyUrl(proxyConfiguration, sessionRefreshCount + 1);
+        currentProxyUrl = await getProxyUrl(proxyConfiguration);
     }
 
     try {
@@ -579,18 +569,19 @@ async function acquireBrowserSession() {
         const attempt = attempts[attemptIndex];
 
         if (attempt.launchErrorOnly && !lastLaunchError) continue;
+        if (attemptIndex > 0) await sleep(2500);
 
         let context;
         let userDataDir;
         let browserLaunched = false;
 
         if (attempt.rotateProxy && proxyConfiguration) {
-            currentProxyUrl = await getProxyUrl(proxyConfiguration, sessionRefreshCount + attemptIndex + 2);
+            currentProxyUrl = await getProxyUrl(proxyConfiguration);
         }
 
+        const proxy = toPlaywrightProxy(currentProxyUrl);
         try {
             userDataDir = await mkdtemp(join(tmpdir(), 'seloger-browser-'));
-            const proxy = toPlaywrightProxy(currentProxyUrl);
             context = await chromium.launchPersistentContext(userDataDir, {
                 channel: 'chrome',
                 headless: attempt.headless,
@@ -662,24 +653,19 @@ async function acquireBrowserSession() {
                 }
             }
 
-            await sleep(2500);
         }
     }
 
-    throw new Error(
-        `Could not establish a SeLoger browser session: ${
-            lastError?.message || 'unknown error'
-        }. If this persists, configure a residential proxy and retry.`,
-    );
+    throw new Error(`Could not establish a SeLoger browser session: ${lastError?.message || 'unknown error'}.`);
 }
 
 async function run() {
     proxyConfiguration = await createProxyConfiguration();
-    currentProxyUrl = proxyConfiguration ? await getProxyUrl(proxyConfiguration, 1) : undefined;
+    currentProxyUrl = proxyConfiguration ? await getProxyUrl(proxyConfiguration) : undefined;
 
     log.info(
         `Starting SeLoger collection | results=${resultsWanted} | max_pages=${maxPages} | proxy=${
-            proxyConfiguration ? 'enabled' : 'disabled'
+            currentProxyUrl ? 'configured' : 'disabled'
         } | source=${initialUrl}`,
     );
 
